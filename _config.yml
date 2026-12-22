@@ -1,0 +1,18 @@
+lang: "en"
+title: "MediaTek MT798x mt_wifi PiSKuit & Residual Vulnerabilities — Neon HotPot 6-Tree Patch Suite (v7.6.7.2 / v7.6.7.3)"
+title_suffix: "TW641 Open-Source Security Hotfixes"
+description: "Filename-routed, 0-fuzz / 0-offset Neon HotPot security patch suite addressing PiSKuit and extended source-audited flaws across 6 MediaTek MT798x mt_wifi trees (v7.6.7.2 & v7.6.7.3, Linux 5.4 & 6.12)."
+meta_description: "Neon HotPot 6-tree security patches for MediaTek MT798x mt_wifi v7.6.7.2 & v7.6.7.3 (hanwckf, Yuzhii0718, chasey-dev; Linux 5.4 & 6.12). Fixes PiSKuit (PSK+Biscuit: brittle auth that crumbles on touch) DPP/OWE bypasses, ECC kernel freeze, post-SAEnguine regressions & 7.6.7.2 residual flaws with 0-fuzz / 0-offset CI verification."
+keywords: "MediaTek, MT798x, MT7986, MT7981, mt_wifi, PiSKuit, SAEnguine, Neon, HotPot, Wi-Fi Auth Bypass, DPP, OWE, ECC infinite loop, PMF, security patches, v7.6.7.2, v7.6.7.3, GL.iNet, GL-MT6000, Flint 2, v4.11.5, ImmortalWrt, OpenWrt, hanwckf, Yuzhii0718, chasey-dev, TW641"
+software_name: "MediaTek MT798x mt_wifi PiSKuit Neon HotPot 6-Tree Security Patch Suite"
+operating_system: "ImmortalWrt / OpenWrt (Linux 5.4 & 6.12, MediaTek MT798x)"
+github_btn_title: "View Neon HotPot PiSKuit mt_wifi 6-tree security patches on GitHub"
+url: "https://tw641.github.io"
+baseurl: "/MediaTek-MTK-PiSKuit-mt_wifi-Neon-HotPot-Patches"
+github_url: "https://github.com/TW641/MediaTek-MTK-PiSKuit-mt_wifi-Neon-HotPot-Patches"
+
+markdown: kramdown
+kramdown:
+  input: GFM
+  hard_wrap: false
+  auto_ids: true
