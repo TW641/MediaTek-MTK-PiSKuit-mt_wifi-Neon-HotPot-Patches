@@ -1,0 +1,1926 @@
+name: PiSKuit Neon HotPot Hotfix Patch Suite Builder
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_profile:
+        description: "Execution profile (debug_verify = test & artifacts only; release_* = publish GitHub Releases)"
+        required: true
+        default: "debug_verify"
+        type: choice
+        options:
+          - debug_verify
+          - release_split
+          - release_combined
+      target_trees:
+        description: "Target broth tree(s) (h72/y72/c72 = 7.6.7.2; h73/y73/c73 = 7.6.7.3)"
+        required: true
+        default: "all_6"
+        type: choice
+        options:
+          - all_6
+          - all_7672
+          - all_7673
+          - h72
+          - y72
+          - c72
+          - h73
+          - y73
+          - c73
+      ref_mode:
+        description: "Upstream source revision (pinned = verified baseline commits, latest = branch HEAD)"
+        required: true
+        default: "pinned"
+        type: choice
+        options:
+          - pinned
+          - latest
+      source_mode:
+        description: "HotPot patch source discovery (auto = HotPot.zip if present else Neon/ dir)"
+        required: true
+        default: "auto"
+        type: choice
+        options:
+          - auto
+          - zip_only
+          - neon_dir_only
+      patch_filter:
+        description: "Debug filter (comma-separated substrings, e.g. M51b or M5,M6; empty = all patches)"
+        required: false
+        default: ""
+        type: string
+      prefix_mode:
+        description: "HotPot.py --prefix-mode (mt_wifi required for OpenWrt PKG_BUILD_DIR -p1 & quilt refresh)"
+        required: true
+        default: "mt_wifi"
+        type: choice
+        options:
+          - mt_wifi
+          - keep
+          - strip-mt_wifi
+      strict_zero_offset:
+        description: "HotPot.py --strict-zero-offset (fail if GNU patch reports line offset before quilt refresh)"
+        required: false
+        default: false
+        type: boolean
+      compile_verify:
+        description: "Optional OpenWrt real compile gate (default: none — fast patch & quilt verify only)"
+        required: true
+        default: "none"
+        type: choice
+        options:
+          - none
+          - mt_wifi_only
+          - full_firmware
+      hotpot_mode_override:
+        description: "Override HotPot.py --mode (auto_by_profile = split in debug/release_split, combined in release_combined)"
+        required: true
+        default: "auto_by_profile"
+        type: choice
+        options:
+          - auto_by_profile
+          - split
+          - combined
+
+# All custom env vars are strictly prefixed with HP_ to guarantee zero collision with OpenWrt Make variables
+# (never export FILES_DIR, KERNEL_VERSION, PATCH_DIR, TARGET, MODE, PREFIX, OUTPUT_DIR, etc.).
+env:
+  TZ: Asia/Taipei
+  HP_BASE_7672_REPO: TW641/MediaTek-MTK-SAEnguine-mt_wifi-Backport-Patches
+  HP_HANWCKF_URL: https://github.com/hanwckf/immortalwrt-mt798x.git
+  HP_HANWCKF_BRANCH: openwrt-21.02
+  HP_HANWCKF_PINNED_SHA: 07a9d298f2bba66b1e274bf4b8b1949d920ad8d1
+  HP_HANWCKF_PINNED_KERNEL: "5.4.284"
+  HP_YUZHII_URL: https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf.git
+  HP_YUZHII_BRANCH: openwrt-21.02
+  HP_YUZHII_PINNED_SHA: 8539f125f69c7b29d50e1e0067b0acddd6833014
+  HP_YUZHII_PINNED_KERNEL: "5.4.302"
+  HP_CHASEY_URL: https://github.com/chasey-dev/immortalwrt-mt798x-rebase.git
+  HP_CHASEY_BRANCH: "25.12"
+  HP_CHASEY_PINNED_SHA: 6b6cb49719cc3ec228ee373fe767ddf48c525a70
+  HP_CHASEY_PINNED_KERNEL: "6.12.118"
+  HP_HOTPOT_SCRIPT: Neon/HotPot.py
+  HP_HOTPOT_ZIP: Neon/HotPot.zip
+  HP_HOTPOT_DIR: Neon
+  HP_TARBALL_7672: mt79xx_20231229-4012a0.tar.xz
+  HP_TARBALL_7673: mt79xx_20250408-705eb4.tar.xz
+  HP_KEEP_RELEASES: "3"
+
+jobs:
+  plan-and-hotpot:
+    name: "1. Prep 6-Tree Baselines, HotPot Sort & Forensic 0-Fuzz Verify"
+    runs-on: ubuntu-22.04
+    outputs:
+      passed_matrix: ${{ steps.hotpot-eval.outputs.passed_matrix }}
+      has_passed_broths: ${{ steps.hotpot-eval.outputs.has_passed_broths }}
+      all_broths_passed: ${{ steps.hotpot-eval.outputs.all_broths_passed }}
+      failed_broths: ${{ steps.hotpot-eval.outputs.failed_broths }}
+      hotpot_mode: ${{ steps.plan.outputs.hotpot_mode }}
+      should_publish: ${{ steps.plan.outputs.should_publish }}
+      hotpot_rc: ${{ steps.hotpot-run.outputs.hotpot_rc }}
+    steps:
+      - name: Checkout HotPot repository
+        uses: actions/checkout@v4
+
+      - name: Install required tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl git jq xz-utils python3 patch zip
+
+      - name: Resolve execution profile & target broth plan
+        id: plan
+        env:
+          HP_RUN_PROFILE: ${{ inputs.run_profile }}
+          HP_TARGET_TREES: ${{ inputs.target_trees }}
+          HP_PATCH_FILTER: ${{ inputs.patch_filter }}
+          HP_MODE_OVERRIDE: ${{ inputs.hotpot_mode_override }}
+        run: |
+          set -euo pipefail
+          [ -f "$HP_HOTPOT_SCRIPT" ] || { echo "❌ 錯誤：找不到 $HP_HOTPOT_SCRIPT"; exit 1; }
+
+          case "$HP_RUN_PROFILE" in
+            debug_verify)
+              HP_SHOULD_PUBLISH="false"
+              HP_DEFAULT_MODE="split"
+              ;;
+            release_split)
+              HP_SHOULD_PUBLISH="true"
+              HP_DEFAULT_MODE="split"
+              ;;
+            release_combined)
+              HP_SHOULD_PUBLISH="true"
+              HP_DEFAULT_MODE="combined"
+              ;;
+            *)
+              echo "❌ 錯誤：未知的 run_profile ($HP_RUN_PROFILE)"
+              exit 1
+              ;;
+          esac
+
+          if [ "$HP_SHOULD_PUBLISH" = "true" ] && [ -n "$HP_PATCH_FILTER" ]; then
+            echo "❌ 安全阻斷：release 模式 ($HP_RUN_PROFILE) 禁止設定 patch_filter ($HP_PATCH_FILTER)，避免誤發布不完整補丁包！"
+            exit 1
+          fi
+
+          if [ "$HP_MODE_OVERRIDE" = "auto_by_profile" ]; then
+            HP_HOTPOT_MODE="$HP_DEFAULT_MODE"
+          else
+            HP_HOTPOT_MODE="$HP_MODE_OVERRIDE"
+          fi
+
+          case "$HP_TARGET_TREES" in
+            all_6)    HP_ACTIVE_BROTHS="h72 y72 c72 h73 y73 c73" ;;
+            all_7672) HP_ACTIVE_BROTHS="h72 y72 c72" ;;
+            all_7673) HP_ACTIVE_BROTHS="h73 y73 c73" ;;
+            h72|y72|c72|h73|y73|c73) HP_ACTIVE_BROTHS="$HP_TARGET_TREES" ;;
+            *) echo "❌ 錯誤：未知的 target_trees ($HP_TARGET_TREES)"; exit 1 ;;
+          esac
+
+          echo "HP_SHOULD_PUBLISH=${HP_SHOULD_PUBLISH}" >> "$GITHUB_ENV"
+          echo "HP_HOTPOT_MODE=${HP_HOTPOT_MODE}" >> "$GITHUB_ENV"
+          echo "HP_ACTIVE_BROTHS=${HP_ACTIVE_BROTHS}" >> "$GITHUB_ENV"
+
+          echo "should_publish=${HP_SHOULD_PUBLISH}" >> "$GITHUB_OUTPUT"
+          echo "hotpot_mode=${HP_HOTPOT_MODE}" >> "$GITHUB_OUTPUT"
+          echo "active_broths=${HP_ACTIVE_BROTHS}" >> "$GITHUB_OUTPUT"
+
+          echo "✅ Profile=${HP_RUN_PROFILE} | HotPot Mode=${HP_HOTPOT_MODE} | Publish=${HP_SHOULD_PUBLISH}"
+          echo "✅ Active Broths: ${HP_ACTIVE_BROTHS}"
+
+      - name: Stage HotPot patch source (auto zip/dir + optional patch_filter)
+        id: stage-src
+        env:
+          HP_SOURCE_MODE: ${{ inputs.source_mode }}
+          HP_PATCH_FILTER: ${{ inputs.patch_filter }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/out work/hotpot_staged_src
+
+          python3 - <<'PYEOF'
+          import os, zipfile
+          from pathlib import Path
+
+          source_mode = os.environ["HP_SOURCE_MODE"]
+          patch_filter_raw = os.environ.get("HP_PATCH_FILTER", "").strip()
+          zip_path = Path(os.environ["HP_HOTPOT_ZIP"])
+          neon_dir = Path(os.environ["HP_HOTPOT_DIR"])
+          staged_dir = Path("work/hotpot_staged_src")
+          inv_file = Path("work/out/staged_inventory.txt")
+
+          filters = [tok.strip().lower() for tok in patch_filter_raw.split(",") if tok.strip()]
+
+          if source_mode == "zip_only":
+              if not zip_path.is_file():
+                  raise SystemExit(f"❌ 錯誤：source_mode=zip_only 但找不到 {zip_path}")
+              chosen_kind, chosen_path = "zip", zip_path
+          elif source_mode == "neon_dir_only":
+              if not neon_dir.is_dir():
+                  raise SystemExit(f"❌ 錯誤：source_mode=neon_dir_only 但找不到目錄 {neon_dir}")
+              chosen_kind, chosen_path = "dir", neon_dir
+          else:
+              if zip_path.is_file():
+                  chosen_kind, chosen_path = "zip", zip_path
+              elif neon_dir.is_dir():
+                  chosen_kind, chosen_path = "dir", neon_dir
+              else:
+                  raise SystemExit(f"❌ 錯誤：找不到 {zip_path} 也找不到 {neon_dir}/ 目錄")
+
+          entries = []
+          if chosen_kind == "zip":
+              with zipfile.ZipFile(chosen_path, "r") as zf:
+                  for info in zf.infolist():
+                      if info.is_dir():
+                          continue
+                      rel = info.filename.replace("\\", "/")
+                      parts = [p for p in rel.split("/") if p]
+                      if not parts or any(p == "__MACOSX" or p.startswith(".") for p in parts):
+                          continue
+                      if not rel.lower().endswith((".patch", ".diff")):
+                          continue
+                      entries.append((rel, zf.read(info)))
+          else:
+              for p in sorted(chosen_path.rglob("*")):
+                  if not p.is_file():
+                      continue
+                  rel = p.relative_to(chosen_path).as_posix()
+                  parts = [seg for seg in rel.split("/") if seg]
+                  if any(seg == "__MACOSX" or seg.startswith(".") for seg in parts):
+                      continue
+                  if not rel.lower().endswith((".patch", ".diff")):
+                      continue
+                  entries.append((rel, p.read_bytes()))
+
+          if not entries:
+              raise SystemExit(f"❌ 錯誤：在 {chosen_path} 中找不到任何 .patch / .diff 檔案！")
+
+          if filters:
+              matched = [
+                  (rel, data) for rel, data in entries
+                  if any(flt in rel.lower() for flt in filters)
+              ]
+              if not matched:
+                  avail = "\n  - ".join(rel for rel, _ in entries[:30])
+                  raise SystemExit(
+                      f"❌ 錯誤：patch_filter='{patch_filter_raw}' 未匹配到任何補丁！\n可用補丁（前 30 筆）：\n  - {avail}"
+                  )
+              for rel, data in matched:
+                  out_p = staged_dir / rel
+                  out_p.parent.mkdir(parents=True, exist_ok=True)
+                  out_p.write_bytes(data)
+              final_source = str(staged_dir)
+              selected_entries = matched
+          else:
+              final_source = str(chosen_path)
+              selected_entries = entries
+
+          lines = [
+              f"Source Mode   : {source_mode}",
+              f"Detected Base : {chosen_path} ({chosen_kind})",
+              f"Patch Filter  : {patch_filter_raw or '(none — all patches)'}",
+              f"Effective Src : {final_source}",
+              f"Patch Count   : {len(selected_entries)} / {len(entries)}",
+              "",
+              "Staged Patches:",
+          ]
+          for rel, data in sorted(selected_entries, key=lambda x: x[0].lower()):
+              lines.append(f"  - {rel} ({len(data)} bytes)")
+
+          inv_txt = "\n".join(lines) + "\n"
+          inv_file.write_text(inv_txt, encoding="utf-8")
+          print(inv_txt)
+
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as ef:
+              ef.write(f"HP_EFFECTIVE_SOURCE={final_source}\n")
+              ef.write(f"HP_DETECTED_SOURCE_DESC={chosen_path} ({chosen_kind})\n")
+              ef.write(f"HP_STAGED_PATCH_COUNT={len(selected_entries)}\n")
+          PYEOF
+
+      - name: Fetch upstream repos, parse verified kernel paths & pull 7.6.7.2 SAEnguine bundles
+        env:
+          HP_REF_MODE: ${{ inputs.ref_mode }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/repos work/bundles work/base_patches work/source_snapshot work/meta
+
+          need_dev() {
+            local dev="$1"
+            for b in $HP_ACTIVE_BROTHS; do
+              case "$dev:$b" in
+                hanwckf:h72|hanwckf:h73) return 0 ;;
+                yuzhii0718:y72|yuzhii0718:y73) return 0 ;;
+                chasey-dev:c72|chasey-dev:c73) return 0 ;;
+              esac
+            done
+            return 1
+          }
+
+          need_broth() {
+            local target="$1"
+            for b in $HP_ACTIVE_BROTHS; do
+              [ "$b" = "$target" ] && return 0
+            done
+            return 1
+          }
+
+          fetch_repo() {
+            local dev_id="$1"
+            local repo_url="$2"
+            local branch="$3"
+            local pinned_sha="$4"
+            local dst="work/repos/${dev_id}"
+
+            mkdir -p "$dst"
+            git -C "$dst" init -q
+            git -C "$dst" remote add origin "$repo_url"
+            if [ "$HP_REF_MODE" = "pinned" ]; then
+              if git -C "$dst" fetch --depth=1 origin "$pinned_sha" 2>/dev/null; then
+                git -C "$dst" checkout -q --detach FETCH_HEAD
+              else
+                git -C "$dst" fetch --filter=blob:none origin "$branch"
+                git -C "$dst" checkout -q --detach "$pinned_sha"
+              fi
+              local actual_sha
+              actual_sha=$(git -C "$dst" rev-parse HEAD)
+              [ "$actual_sha" = "$pinned_sha" ] || { echo "❌ 錯誤：${dev_id} SHA 不符 (${actual_sha} != ${pinned_sha})"; exit 1; }
+            else
+              git -C "$dst" fetch --depth=1 origin "$branch"
+              git -C "$dst" checkout -q --detach FETCH_HEAD
+            fi
+            echo "✅ [REPO] ${dev_id} @ $(git -C "$dst" rev-parse HEAD) ($(git -C "$dst" log -n 1 --oneline))"
+          }
+
+          extract_kernel_meta() {
+            local dev_id="$1"
+            local kfile="$2"
+            local kmajor="$3"
+            local repo_dir="work/repos/${dev_id}"
+            python3 - "$repo_dir" "$kfile" "$kmajor" <<'PYEOF'
+          import json, re, sys
+          from pathlib import Path
+
+          repo_dir = Path(sys.argv[1])
+          kfile = repo_dir / sys.argv[2]
+          major = sys.argv[3]
+          assert kfile.is_file(), f"❌ 找不到核心版本定義檔：{kfile}"
+          txt = kfile.read_text(encoding="utf-8")
+
+          m_ver = re.search(rf"^LINUX_VERSION-{re.escape(major)}\s*=\s*(\S*)\s*$", txt, re.MULTILINE)
+          assert m_ver, f"❌ 無法在 {kfile} 解析 LINUX_VERSION-{major}"
+          full_ver = f"{major}{m_ver.group(1).strip()}"
+
+          m_hash = re.search(rf"^LINUX_KERNEL_HASH-{re.escape(full_ver)}\s*=\s*([0-9a-fA-F]{{64}})\s*$", txt, re.MULTILINE)
+          khash = m_hash.group(1).lower() if m_hash else "unknown"
+          print(json.dumps({"kernel_version": full_ver, "kernel_hash": khash}))
+          PYEOF
+          }
+
+          prepare_7672_broth() {
+            local broth="$1"
+            local dev_id="$2"
+            local dev_display="$3"
+            local series="$4"
+            local repo_url="$5"
+            local branch="$6"
+            local pinned_sha="$7"
+            local pinned_kernel="$8"
+            local kfile="$9"
+            local kmajor="${10}"
+            local shell_patch_dir="${11}"
+            local base_tar_name="${12}"
+
+            local repo_dir="work/repos/${dev_id}"
+            local src_full_sha src_short_sha src_oneline
+            src_full_sha=$(git -C "$repo_dir" rev-parse HEAD)
+            src_short_sha="${src_full_sha:0:8}"
+            src_oneline=$(git -C "$repo_dir" log -n 1 --oneline)
+
+            local kjson build_kernel build_khash
+            kjson=$(extract_kernel_meta "$dev_id" "$kfile" "$kmajor")
+            build_kernel=$(jq -r '.kernel_version' <<< "$kjson")
+            build_khash=$(jq -r '.kernel_hash' <<< "$kjson")
+
+            local pinned_tag="v7.6.7.2-${dev_id}-k${pinned_kernel}-${pinned_sha:0:8}"
+            local exact_tag="v7.6.7.2-${dev_id}-k${build_kernel}-${src_short_sha}"
+            local resolved_tag="" resolution_note=""
+            local btmp="work/bundles/${broth}_tmp"
+            local bdst="work/bundles/${broth}"
+            rm -rf "$btmp" "$bdst"
+            mkdir -p "$btmp" "$bdst"
+
+            if curl -fsSL --retry 2 --retry-delay 2 \
+              "https://github.com/${HP_BASE_7672_REPO}/releases/download/${exact_tag}/sha256sum.txt" \
+              -o "${btmp}/sha256sum.txt"; then
+              resolved_tag="$exact_tag"
+              resolution_note="exact commit & kernel match"
+            elif [ "$HP_REF_MODE" = "latest" ]; then
+              echo "⚠️ [${broth}] 找不到 ${exact_tag}，latest 模式自動搜尋最新 v7.6.7.2-${dev_id}-* 基準包..."
+              local api_hdr=()
+              [ -n "${GITHUB_TOKEN:-}" ] && api_hdr=(-H "Authorization: Bearer ${GITHUB_TOKEN}")
+              local latest_tag
+              latest_tag=$(curl -fsSL "${api_hdr[@]}" "https://api.github.com/repos/${HP_BASE_7672_REPO}/releases?per_page=30" \
+                | jq -r --arg p "v7.6.7.2-${dev_id}-" '[.[] | select(.tag_name | startswith($p))][0].tag_name // empty' || true)
+              resolved_tag="${latest_tag:-$pinned_tag}"
+              resolution_note="latest-mode fallback to ${resolved_tag}"
+              curl -fsSL --retry 3 --retry-delay 2 \
+                "https://github.com/${HP_BASE_7672_REPO}/releases/download/${resolved_tag}/sha256sum.txt" \
+                -o "${btmp}/sha256sum.txt" \
+                || { echo "❌ 錯誤：無法從 ${HP_BASE_7672_REPO}@${resolved_tag} 下載 sha256sum.txt"; exit 1; }
+            else
+              echo "❌ 錯誤：pinned 模式下找不到對應 SAEnguine 7.6.7.2 基準包 ${HP_BASE_7672_REPO}@${exact_tag}"
+              exit 1
+            fi
+
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "https://github.com/${HP_BASE_7672_REPO}/releases/download/${resolved_tag}/${base_tar_name}" \
+              -o "${btmp}/${base_tar_name}"
+
+            # Layer 1 SHA256 check: archive
+            (
+              cd "$btmp"
+              grep -F "  ${base_tar_name}" sha256sum.txt | grep -q . || { echo "❌ 錯誤：sha256sum.txt 缺少 ${base_tar_name}"; exit 1; }
+              grep -F "  ${base_tar_name}" sha256sum.txt | sha256sum -c -
+            )
+            local base_tar_sha256
+            base_tar_sha256=$(sha256sum "${btmp}/${base_tar_name}" | awk '{print $1}')
+
+            # Extract & Layer 2 SHA256 check: every individual patch file
+            tar -C "$bdst" -xzf "${btmp}/${base_tar_name}"
+            (
+              cd "$bdst"
+              grep -F "  ${shell_patch_dir}/" "../${broth}_tmp/sha256sum.txt" | grep -q . || { echo "❌ 錯誤：sha256sum.txt 缺少 ${shell_patch_dir}/ 明細"; exit 1; }
+              grep -F "  ${shell_patch_dir}/" "../${broth}_tmp/sha256sum.txt" | sha256sum -c -
+            )
+
+            mkdir -p "work/base_patches/${broth}" "work/source_snapshot/${broth}"
+            cp -a "${bdst}/${shell_patch_dir}/." "work/base_patches/${broth}/"
+            cp -a "${bdst}/${shell_patch_dir}/." "work/source_snapshot/${broth}/"
+
+            local base_cnt
+            base_cnt=$(find "work/base_patches/${broth}" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) | wc -l)
+
+            jq -n \
+              --arg broth "$broth" \
+              --arg dev_id "$dev_id" \
+              --arg dev_display "$dev_display" \
+              --arg series "$series" \
+              --arg driver_ver "7672" \
+              --arg driver_dot "7.6.7.2" \
+              --arg repo_url "$repo_url" \
+              --arg repo_branch "$branch" \
+              --arg ref_mode "$HP_REF_MODE" \
+              --arg source_full_sha "$src_full_sha" \
+              --arg source_short_sha "$src_short_sha" \
+              --arg source_oneline "$src_oneline" \
+              --arg kernel_file "$kfile" \
+              --arg kernel_major "$kmajor" \
+              --arg kernel_version "$build_kernel" \
+              --arg kernel_hash "$build_khash" \
+              --arg base_origin "${HP_BASE_7672_REPO}@${resolved_tag} (${resolution_note})" \
+              --arg base_7672_tag "$resolved_tag" \
+              --arg base_7672_sha256 "$base_tar_sha256" \
+              --arg output_patch_dir "$shell_patch_dir" \
+              --arg out_tar_name "mt_wifi-7.6.7.2-${dev_id}-${shell_patch_dir}.tar.gz" \
+              --arg out_zip_name "mt_wifi-7.6.7.2-${dev_id}-${shell_patch_dir}-full.zip" \
+              --arg release_prefix "v7.6.7.2-${dev_id}-" \
+              --argjson base_patch_count "$base_cnt" \
+              '{
+                broth: $broth, dev_id: $dev_id, dev_display: $dev_display, series: $series,
+                driver_ver: $driver_ver, driver_dot: $driver_dot,
+                repo_url: $repo_url, repo_branch: $repo_branch, ref_mode: $ref_mode,
+                source_full_sha: $source_full_sha, source_short_sha: $source_short_sha, source_oneline: $source_oneline,
+                kernel_file: $kernel_file, kernel_major: $kernel_major,
+                kernel_version: $kernel_version, kernel_hash: $kernel_hash,
+                base_origin: $base_origin, base_7672_tag: $base_7672_tag, base_7672_sha256: $base_7672_sha256,
+                output_patch_dir: $output_patch_dir,
+                out_tar_name: $out_tar_name, out_zip_name: $out_zip_name,
+                release_prefix: $release_prefix, base_patch_count: $base_patch_count,
+                strict_baseline_zero_fuzz: true
+              }' > "work/meta/${broth}.json"
+            echo "✅ [${broth}] 7.6.7.2 SAEnguine 基準包雙層 SHA256 驗證完成：${resolved_tag}（${base_cnt} 支，外殼=${shell_patch_dir}）"
+          }
+
+          prepare_7673_broth() {
+            local broth="$1"
+            local dev_id="$2"
+            local dev_display="$3"
+            local series="$4"
+            local repo_url="$5"
+            local branch="$6"
+            local kfile="$7"
+            local kmajor="$8"
+
+            local repo_dir="work/repos/${dev_id}"
+            local src_full_sha src_short_sha src_oneline
+            src_full_sha=$(git -C "$repo_dir" rev-parse HEAD)
+            src_short_sha="${src_full_sha:0:8}"
+            src_oneline=$(git -C "$repo_dir" log -n 1 --oneline)
+
+            local kjson build_kernel build_khash
+            kjson=$(extract_kernel_meta "$dev_id" "$kfile" "$kmajor")
+            build_kernel=$(jq -r '.kernel_version' <<< "$kjson")
+            build_khash=$(jq -r '.kernel_hash' <<< "$kjson")
+
+            local src_dir="${repo_dir}/package/mtk/drivers/mt_wifi/patches-7673"
+            [ -d "$src_dir" ] || { echo "❌ 錯誤：找不到上游原生 ${src_dir}"; exit 1; }
+
+            mkdir -p "work/base_patches/${broth}" "work/source_snapshot/${broth}"
+            find "$src_dir" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -exec cp -a {} "work/base_patches/${broth}/" \;
+            find "$src_dir" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -exec cp -a {} "work/source_snapshot/${broth}/" \;
+
+            local base_cnt
+            base_cnt=$(find "work/base_patches/${broth}" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) | wc -l)
+
+            jq -n \
+              --arg broth "$broth" \
+              --arg dev_id "$dev_id" \
+              --arg dev_display "$dev_display" \
+              --arg series "$series" \
+              --arg driver_ver "7673" \
+              --arg driver_dot "7.6.7.3" \
+              --arg repo_url "$repo_url" \
+              --arg repo_branch "$branch" \
+              --arg ref_mode "$HP_REF_MODE" \
+              --arg source_full_sha "$src_full_sha" \
+              --arg source_short_sha "$src_short_sha" \
+              --arg source_oneline "$src_oneline" \
+              --arg kernel_file "$kfile" \
+              --arg kernel_major "$kmajor" \
+              --arg kernel_version "$build_kernel" \
+              --arg kernel_hash "$build_khash" \
+              --arg base_origin "upstream native ${dev_id}@${src_short_sha}:package/mtk/drivers/mt_wifi/patches-7673" \
+              --arg base_7672_tag "" \
+              --arg base_7672_sha256 "" \
+              --arg output_patch_dir "patches-7673" \
+              --arg out_tar_name "mt_wifi-7.6.7.3-${dev_id}-patches-7673.tar.gz" \
+              --arg out_zip_name "mt_wifi-7.6.7.3-${dev_id}-patches-7673-full.zip" \
+              --arg release_prefix "v7.6.7.3-${dev_id}-" \
+              --argjson base_patch_count "$base_cnt" \
+              '{
+                broth: $broth, dev_id: $dev_id, dev_display: $dev_display, series: $series,
+                driver_ver: $driver_ver, driver_dot: $driver_dot,
+                repo_url: $repo_url, repo_branch: $repo_branch, ref_mode: $ref_mode,
+                source_full_sha: $source_full_sha, source_short_sha: $source_short_sha, source_oneline: $source_oneline,
+                kernel_file: $kernel_file, kernel_major: $kernel_major,
+                kernel_version: $kernel_version, kernel_hash: $kernel_hash,
+                base_origin: $base_origin, base_7672_tag: $base_7672_tag, base_7672_sha256: $base_7672_sha256,
+                output_patch_dir: $output_patch_dir,
+                out_tar_name: $out_tar_name, out_zip_name: $out_zip_name,
+                release_prefix: $release_prefix, base_patch_count: $base_patch_count,
+                strict_baseline_zero_fuzz: false
+              }' > "work/meta/${broth}.json"
+            echo "✅ [${broth}] 7.6.7.3 上游原生基準收集完成（${base_cnt} 支，目錄=patches-7673）"
+          }
+
+          need_dev "hanwckf"    && fetch_repo "hanwckf"    "$HP_HANWCKF_URL" "$HP_HANWCKF_BRANCH" "$HP_HANWCKF_PINNED_SHA"
+          need_dev "yuzhii0718" && fetch_repo "yuzhii0718" "$HP_YUZHII_URL"  "$HP_YUZHII_BRANCH"  "$HP_YUZHII_PINNED_SHA"
+          need_dev "chasey-dev" && fetch_repo "chasey-dev" "$HP_CHASEY_URL"  "$HP_CHASEY_BRANCH"  "$HP_CHASEY_PINNED_SHA"
+
+          # Verified kernel version file paths:
+          # - hanwckf    : include/kernel-5.4
+          # - yuzhii0718 : include/kernel-5.4
+          # - chasey-dev : target/linux/generic/kernel-6.12
+          need_broth "h72" && prepare_7672_broth "h72" "hanwckf"    "Hanwckf"    "21.02" "$HP_HANWCKF_URL" "$HP_HANWCKF_BRANCH" "$HP_HANWCKF_PINNED_SHA" "$HP_HANWCKF_PINNED_KERNEL" "include/kernel-5.4"               "5.4"  "patches-7673" "mt_wifi-7.6.7.2-hanwckf-patches-7673.tar.gz"
+          need_broth "y72" && prepare_7672_broth "y72" "yuzhii0718" "Yuzhii0718" "21.02" "$HP_YUZHII_URL"  "$HP_YUZHII_BRANCH"  "$HP_YUZHII_PINNED_SHA"  "$HP_YUZHII_PINNED_KERNEL"  "include/kernel-5.4"               "5.4"  "patches-7673" "mt_wifi-7.6.7.2-yuzhii0718-patches-7673.tar.gz"
+          need_broth "c72" && prepare_7672_broth "c72" "chasey-dev" "chasey-dev" "25.12" "$HP_CHASEY_URL"  "$HP_CHASEY_BRANCH"  "$HP_CHASEY_PINNED_SHA"  "$HP_CHASEY_PINNED_KERNEL"  "target/linux/generic/kernel-6.12" "6.12" "patches-7672" "mt_wifi-7.6.7.2-chasey-dev-patches-7672.tar.gz"
+
+          need_broth "h73" && prepare_7673_broth "h73" "hanwckf"    "Hanwckf"    "21.02" "$HP_HANWCKF_URL" "$HP_HANWCKF_BRANCH" "include/kernel-5.4"               "5.4"
+          need_broth "y73" && prepare_7673_broth "y73" "yuzhii0718" "Yuzhii0718" "21.02" "$HP_YUZHII_URL"  "$HP_YUZHII_BRANCH"  "include/kernel-5.4"               "5.4"
+          need_broth "c73" && prepare_7673_broth "c73" "chasey-dev" "chasey-dev" "25.12" "$HP_CHASEY_URL"  "$HP_CHASEY_BRANCH"  "target/linux/generic/kernel-6.12" "6.12"
+
+      - name: Acquire & verify mt_wifi 7.6.7.2 / 7.6.7.3 base tarballs (read-only verify, never redistributed)
+        run: |
+          set -euo pipefail
+          mkdir -p work/tarballs
+
+          python3 - <<'PYEOF'
+          import hashlib, json, os, re, shutil, subprocess
+          from pathlib import Path
+
+          active_broths = os.environ["HP_ACTIVE_BROTHS"].split()
+          need_vers = {"7672" if b.endswith("72") else "7673" for b in active_broths}
+
+          targets = {}
+          if "7672" in need_vers:
+              targets["7672"] = os.environ["HP_TARBALL_7672"]
+          if "7673" in need_vers:
+              targets["7673"] = os.environ["HP_TARBALL_7673"]
+
+          hanwckf_sha = os.environ["HP_HANWCKF_PINNED_SHA"]
+          makefiles = [
+              Path("work/repos/hanwckf/package/mtk/drivers/mt_wifi/Makefile"),
+              Path("work/repos/yuzhii0718/package/mtk/drivers/mt_wifi/Makefile"),
+              Path("work/repos/chasey-dev/package/mtk/drivers/mt_wifi/Makefile"),
+          ]
+
+          def extract_base_urls(mk_path: Path):
+              if not mk_path.is_file():
+                  return []
+              text = mk_path.read_text(encoding="utf-8", errors="replace")
+              vars_map = {}
+              for line in text.splitlines():
+                  m = re.match(r"^\s*([A-Za-z0-9_]+)\s*[:+?]?=\s*(.*?)\s*$", line)
+                  if m:
+                      vars_map[m.group(1)] = m.group(2)
+              def expand(val):
+                  for _ in range(8):
+                      new = re.sub(r"\$\(([A-Za-z0-9_]+)\)", lambda x: vars_map.get(x.group(1), x.group(0)), val)
+                      if new == val:
+                          break
+                      val = new
+                  return val
+              urls = []
+              for raw in (vars_map.get("PKG_SOURCE_URL", ""), text):
+                  for u in re.findall(r"https?://[^\s'\"\\)]+", expand(raw)):
+                      u = u.rstrip("/")
+                      if u.endswith((".tar.xz", ".tar.gz", ".tgz")):
+                          u = u.rsplit("/", 1)[0]
+                      if u not in urls:
+                          urls.append(u)
+              return urls
+
+          base_urls = []
+          for mk in makefiles:
+              for u in extract_base_urls(mk):
+                  if u not in base_urls:
+                      base_urls.append(u)
+          for fb in (
+              f"https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/{hanwckf_sha}/dl",
+              "https://downloads.immortalwrt.org/sources",
+              "https://sources.openwrt.org",
+          ):
+              if fb not in base_urls:
+                  base_urls.append(fb)
+
+          tarball_meta = {}
+          for ver, fname in sorted(targets.items()):
+              dest = Path("work/tarballs") / fname
+              resolved_url = ""
+              ok = False
+
+              # 1. Prefer already-cloned local repo dl/ tarball if valid
+              for repo_name in ("hanwckf", "yuzhii0718", "chasey-dev"):
+                  local_cand = Path(f"work/repos/{repo_name}/dl/{fname}")
+                  if local_cand.is_file() and local_cand.stat().st_size > 100000:
+                      chk = subprocess.run(["xz", "-t", str(local_cand)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      if chk.returncode == 0:
+                          shutil.copy2(local_cand, dest)
+                          resolved_url = f"https://raw.githubusercontent.com/hanwckf/immortalwrt-mt798x/{hanwckf_sha}/dl/{fname}"
+                          ok = True
+                          print(f"[{ver}] Loaded verified local dl tarball: {local_cand}")
+                          break
+
+              # 2. Download from candidate mirrors if not found locally
+              if not ok:
+                  for base in base_urls:
+                      url = f"{base}/{fname}"
+                      print(f"[{ver}] Trying {url}")
+                      res = subprocess.run(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "15", "-o", str(dest), url])
+                      if res.returncode == 0 and dest.is_file() and dest.stat().st_size > 100000:
+                          chk = subprocess.run(["xz", "-t", str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                          if chk.returncode == 0:
+                              resolved_url = url
+                              ok = True
+                              break
+                      if dest.exists():
+                          dest.unlink()
+
+              if not ok:
+                  raise SystemExit(f"❌ 錯誤：無法取得有效的 {fname}")
+
+              raw = dest.read_bytes()
+              sha256_hex = hashlib.sha256(raw).hexdigest()
+              md5_hex = hashlib.md5(raw).hexdigest()
+              tarball_meta[ver] = {
+                  "filename": fname,
+                  "size": len(raw),
+                  "sha256": sha256_hex,
+                  "md5": md5_hex,
+                  "download_url": resolved_url,
+                  "fallback_urls": [f"{b}/{fname}" for b in base_urls],
+              }
+              print(f"✅ [{ver}] {fname} | SHA256={sha256_hex} | MD5={md5_hex}")
+
+          Path("work/meta/tarballs.json").write_text(json.dumps(tarball_meta, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+
+      - name: Apply baseline patches to build post-baseline trees (work/patched/*)
+        run: |
+          set -euo pipefail
+          mkdir -p work/patched work/hotpot_dst
+
+          python3 - <<'PYEOF'
+          import json, os, re, shutil, subprocess
+          from pathlib import Path
+
+          active_broths = os.environ["HP_ACTIVE_BROTHS"].split()
+          tarballs = json.loads(Path("work/meta/tarballs.json").read_text(encoding="utf-8"))
+
+          def find_mt_wifi_parent(extract_dir: Path) -> Path:
+              if (extract_dir / "mt_wifi").is_dir():
+                  return extract_dir
+              for root, _, files in os.walk(extract_dir):
+                  if "cmm_wpa.c" in files and os.path.basename(root) == "security":
+                      return Path(root).parent.parent.parent
+              raise SystemExit(f"❌ 找不到 mt_wifi 根目錄於 {extract_dir}")
+
+          def strip_path(path_str: str, p: int) -> str:
+              norm = re.sub(r"/+", "/", path_str)
+              if p == 0:
+                  return norm
+              parts = norm.split("/", p)
+              return parts[p] if len(parts) > p else ""
+
+          def detect_strip(patch_path: Path, pkg_dir: Path) -> str:
+              targets = []
+              for line in patch_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                  if line.startswith(("+++ ", "--- ")):
+                      raw = line[4:].strip().split("\t")[0].split(" ")[0]
+                      if raw and raw != "/dev/null":
+                          targets.append(raw)
+              best_p, best_hits = None, 0
+              for p in (1, 0, 2):
+                  hits = sum(1 for t in targets if (rel := strip_path(t, p)) and (pkg_dir / rel).is_file())
+                  if hits > best_hits:
+                      best_hits, best_p = hits, p
+              if best_p is not None:
+                  return f"-p{best_p}"
+              for p in (1, 0, 2):
+                  for t in targets:
+                      rel = strip_path(t, p)
+                      parent = os.path.dirname(rel)
+                      if parent and (pkg_dir / parent).is_dir():
+                          return f"-p{p}"
+              return "-p1"
+
+          tree_roots = {}
+          for broth in active_broths:
+              meta = json.loads(Path(f"work/meta/{broth}.json").read_text(encoding="utf-8"))
+              ver = meta["driver_ver"]
+              dev_id = meta["dev_id"]
+              strict_zero = bool(meta["strict_baseline_zero_fuzz"])
+              tar_path = Path("work/tarballs") / tarballs[ver]["filename"]
+
+              dst = Path("work/patched") / broth
+              if dst.exists():
+                  shutil.rmtree(dst)
+              dst.mkdir(parents=True, exist_ok=True)
+              subprocess.check_call(["tar", "-xf", str(tar_path), "-C", str(dst)])
+              pkg_dir = find_mt_wifi_parent(dst)
+
+              # Overlay repo package/mtk/drivers/mt_wifi/src (matches real OpenWrt Build/Prepare)
+              src_overlay = Path(f"work/repos/{dev_id}/package/mtk/drivers/mt_wifi/src")
+              if src_overlay.is_dir():
+                  shutil.copytree(src_overlay, pkg_dir, dirs_exist_ok=True)
+
+              base_dir = Path("work/base_patches") / broth
+              patches = sorted(
+                  [p for p in base_dir.iterdir() if p.is_file() and p.suffix.lower() in (".patch", ".diff")],
+                  key=lambda x: x.name.encode("utf-8"),
+              )
+              if not patches:
+                  raise SystemExit(f"❌ 錯誤：{base_dir} 內沒有基準補丁")
+
+              zero_cnt, off_cnt, fuzz_cnt = 0, 0, 0
+              for p in patches:
+                  strip = detect_strip(p, pkg_dir)
+                  dry0 = subprocess.run(
+                      ["patch", strip, "--fuzz=0", "--dry-run", "--batch", "--no-backup-if-mismatch", "-i", str(p.resolve())],
+                      cwd=str(pkg_dir), capture_output=True, text=True
+                  )
+                  if dry0.returncode == 0:
+                      res = subprocess.run(
+                          ["patch", strip, "--fuzz=0", "--batch", "--no-backup-if-mismatch", "-i", str(p.resolve())],
+                          cwd=str(pkg_dir), capture_output=True, text=True
+                      )
+                      out = (res.stdout or "") + "\n" + (res.stderr or "")
+                      if res.returncode != 0:
+                          raise SystemExit(f"❌ 基準補丁套用失敗 {broth} :: {p.name}\n{out}")
+                      if re.search(r"\boffset\s+-?\d+", out):
+                          off_cnt += 1
+                      else:
+                          zero_cnt += 1
+                  else:
+                      out0 = (dry0.stdout or "") + "\n" + (dry0.stderr or "")
+                      if strict_zero:
+                          raise SystemExit(f"❌ 7.6.7.2 基準補丁嚴格 0-fuzz 失敗 {broth} :: {p.name}\n{out0}")
+                      res2 = subprocess.run(
+                          ["patch", strip, "--fuzz=2", "--batch", "--no-backup-if-mismatch", "-i", str(p.resolve())],
+                          cwd=str(pkg_dir), capture_output=True, text=True
+                      )
+                      out2 = (res2.stdout or "") + "\n" + (res2.stderr or "")
+                      if res2.returncode != 0:
+                          raise SystemExit(f"❌ 7.6.7.3 基準補丁套用失敗 {broth} :: {p.name}\n{out2}")
+                      fuzz_cnt += 1
+
+              # Copy baseline patches into HotPot dst dir so HotPot.py auto-detects max existing seq number
+              hp_dst = Path("work/hotpot_dst") / broth
+              if hp_dst.exists():
+                  shutil.rmtree(hp_dst)
+              shutil.copytree(base_dir, hp_dst)
+
+              tree_roots[broth] = str(pkg_dir)
+              print(f"✅ [{broth}] 基準樹就緒 ({pkg_dir}) | patches={len(patches)} (0-fuzz/0-off={zero_cnt}, off={off_cnt}, fuzz2={fuzz_cnt})")
+
+          Path("work/meta/tree_roots.json").write_text(json.dumps(tree_roots, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+
+      - name: Run Neon/HotPot.py 6-Broth Sort & Strict 0-Fuzz Verify (Non-Fatal Capture)
+        id: hotpot-run
+        env:
+          HP_PREFIX_MODE: ${{ inputs.prefix_mode }}
+          HP_STRICT_ZERO_OFFSET: ${{ inputs.strict_zero_offset }}
+        run: |
+          set -euo pipefail
+          mkdir -p work/out
+
+          ARGS=(
+            "$HP_HOTPOT_SCRIPT"
+            --source "$HP_EFFECTIVE_SOURCE"
+            --mode "$HP_HOTPOT_MODE"
+            --prefix-mode "$HP_PREFIX_MODE"
+            --report work/out/hotpot_verify_report.txt
+          )
+
+          if [ "$HP_STRICT_ZERO_OFFSET" = "true" ]; then
+            ARGS+=(--strict-zero-offset)
+          fi
+
+          for broth in $HP_ACTIVE_BROTHS; do
+            TREE_ROOT=$(jq -r --arg b "$broth" '.[$b]' work/meta/tree_roots.json)
+            ARGS+=(--dst "${broth}=work/hotpot_dst/${broth}")
+            ARGS+=(--verify-tree "${broth}=${TREE_ROOT}")
+          done
+
+          echo "▶ Executing: python3 ${ARGS[*]}"
+          set +e
+          python3 "${ARGS[@]}" 2>&1 | tee work/out/hotpot_console.log
+          HP_RC=${PIPESTATUS[0]}
+          set -e
+
+          echo "hotpot_rc=${HP_RC}" >> "$GITHUB_OUTPUT"
+          echo "HP_HOTPOT_RC=${HP_RC}" >> "$GITHUB_ENV"
+          echo "ℹ️ Neon/HotPot.py exited with code ${HP_RC} (logs preserved in work/out/)"
+
+      - name: Evaluate per-broth status & Run Smart Forensic Conflict Analyzer on ANY failure
+        id: hotpot-eval
+        env:
+          HP_PREFIX_MODE: ${{ inputs.prefix_mode }}
+          HP_STRICT_ZERO_OFFSET: ${{ inputs.strict_zero_offset }}
+          HP_RUN_PROFILE: ${{ inputs.run_profile }}
+        run: |
+          set -euo pipefail
+
+          python3 - <<'PYEOF'
+          import difflib, importlib.util, json, os, re, shutil, subprocess, tempfile
+          from pathlib import Path
+
+          active_broths = os.environ["HP_ACTIVE_BROTHS"].split()
+          hotpot_rc = int(os.environ["HP_HOTPOT_RC"])
+          hotpot_script = Path(os.environ["HP_HOTPOT_SCRIPT"])
+          effective_source = Path(os.environ["HP_EFFECTIVE_SOURCE"])
+          prefix_mode = os.environ["HP_PREFIX_MODE"]
+          strict_zero_offset = os.environ["HP_STRICT_ZERO_OFFSET"].lower() == "true"
+          hotpot_mode = os.environ["HP_HOTPOT_MODE"]
+          report_path = Path("work/out/hotpot_verify_report.txt")
+          tree_roots = json.loads(Path("work/meta/tree_roots.json").read_text(encoding="utf-8"))
+          tarballs = json.loads(Path("work/meta/tarballs.json").read_text(encoding="utf-8"))
+
+          # Import Neon/HotPot.py directly so sorting, numbering & prefix normalization stay 100% in sync
+          spec = importlib.util.spec_from_file_location("hotpot_mod", str(hotpot_script))
+          hp = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(hp)
+
+          report_text = report_path.read_text(encoding="utf-8", errors="replace") if report_path.is_file() else ""
+
+          broth_sections = {}
+          cur_b = None
+          for ln in report_text.splitlines():
+              m = re.match(r"^\[([a-z0-9]+)\]\s+", ln)
+              if m and m.group(1) in active_broths:
+                  cur_b = m.group(1)
+                  broth_sections[cur_b] = [ln]
+              elif cur_b is not None:
+                  broth_sections[cur_b].append(ln)
+
+          passed_broths = []
+          failed_broths = []
+          for b in active_broths:
+              sec = "\n".join(broth_sections.get(b, []))
+              has_fail = bool(re.search(r"\[FAIL\b|\[ERROR\]", sec))
+              if has_fail or (hotpot_rc != 0 and b not in broth_sections):
+                  failed_broths.append(b)
+              else:
+                  passed_broths.append(b)
+
+          # Prepare handoff package for all passing broths
+          handoff_root = Path("work/handoff")
+          handoff_root.mkdir(parents=True, exist_ok=True)
+          if report_path.is_file():
+              shutil.copy2(report_path, handoff_root / "hotpot_verify_report.txt")
+
+          passed_matrix_items = []
+          for b in passed_broths:
+              meta = json.loads(Path(f"work/meta/{b}.json").read_text(encoding="utf-8"))
+              ver = meta["driver_ver"]
+              meta["tarball"] = tarballs[ver]
+              meta["hotpot_mode"] = hotpot_mode
+
+              base_files = {p.name for p in Path(f"work/base_patches/{b}").iterdir() if p.is_file() and p.suffix.lower() in (".patch", ".diff")}
+              dst_files = sorted(p.name for p in Path(f"work/hotpot_dst/{b}").iterdir() if p.is_file() and p.suffix.lower() in (".patch", ".diff"))
+              added_files = [fn for fn in dst_files if fn not in base_files]
+              meta["hotpot_added_count"] = len(added_files)
+              meta["hotpot_added_files"] = added_files
+              meta["total_patch_count"] = len(dst_files)
+
+              b_ho = handoff_root / b
+              shutil.copytree(f"work/source_snapshot/{b}", b_ho / "source_snapshot", dirs_exist_ok=True)
+              shutil.copytree(f"work/hotpot_dst/{b}", b_ho / "work_patches", dirs_exist_ok=True)
+              (b_ho / "hotpot_added.list").write_text("\n".join(added_files) + ("\n" if added_files else ""), encoding="utf-8")
+              (b_ho / "meta.json").write_text(json.dumps(meta, indent=2) + "\n", encoding="utf-8")
+
+              src_ov = Path(f"work/repos/{meta['dev_id']}/package/mtk/drivers/mt_wifi/src")
+              if src_ov.is_dir():
+                  shutil.copytree(src_ov, b_ho / "src_overlay", dirs_exist_ok=True)
+
+              passed_matrix_items.append({
+                  "broth": b,
+                  "dev_id": meta["dev_id"],
+                  "dev_display": meta["dev_display"],
+                  "series": meta["series"],
+                  "driver_ver": meta["driver_ver"],
+                  "driver_dot": meta["driver_dot"],
+                  "kernel_version": meta["kernel_version"],
+                  "source_short_sha": meta["source_short_sha"],
+                  "output_patch_dir": meta["output_patch_dir"],
+                  "release_prefix": meta["release_prefix"],
+                  "out_tar_name": meta["out_tar_name"],
+                  "out_zip_name": meta["out_zip_name"],
+              })
+
+          # ------------------------------------------------------------------
+          # SMART FORENSIC CONFLICT ANALYZER (runs on EVERY failed broth)
+          # Never halts at first error: scans the full queue, classifies
+          # ALREADY_APPLIED_OR_DUPLICATE / CONTEXT_DRIFT_FUZZ2_OK / HARD_CONFLICT,
+          # captures exact .patch + .rej + FULL current source file + smart anchor slices!
+          # ------------------------------------------------------------------
+          summary_md = [
+              "## 🍲 PiSKuit Neon HotPot — Stage 1 Verification Summary",
+              "",
+              f"- **Profile:** `{os.environ['HP_RUN_PROFILE']}` | **HotPot Mode:** `{hotpot_mode}` | **Prefix:** `{prefix_mode}`",
+              f"- **Source:** `{os.environ['HP_DETECTED_SOURCE_DESC']}` (`{os.environ['HP_STAGED_PATCH_COUNT']}` staged patch files)",
+              f"- **HotPot Exit Code:** `{hotpot_rc}` | **Passed Broths:** `{', '.join(passed_broths) or '(none)'}` | **Failed Broths:** `{', '.join(failed_broths) or '(none)'}`",
+              "",
+          ]
+
+          def resolve_in_tree(tree_root: Path, rel_path: str):
+              for cand in (
+                  tree_root / rel_path,
+                  tree_root / "mt_wifi" / rel_path,
+                  tree_root / rel_path[len("mt_wifi/"):] if rel_path.startswith("mt_wifi/") else None,
+              ):
+                  if cand is not None and cand.is_file():
+                      return cand
+              return None
+
+          def parse_hunks(patch_text: str):
+              hunks = []
+              cur_file = None
+              cur_hunk = None
+              for ln in patch_text.splitlines():
+                  if ln.startswith("+++ "):
+                      raw = ln[4:].strip().split("\t")[0].split(" ")[0]
+                      cur_file = re.sub(r"^b/", "", re.sub(r"/+", "/", raw))
+                  elif ln.startswith("@@ "):
+                      m = re.match(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@\s*(.*)$", ln)
+                      if m:
+                          cur_hunk = {
+                              "file": cur_file or "",
+                              "old_start": int(m.group(1)),
+                              "old_cnt": int(m.group(2) or "1"),
+                              "new_start": int(m.group(3)),
+                              "new_cnt": int(m.group(4) or "1"),
+                              "func_hint": m.group(5).strip(),
+                              "removed": [],
+                              "added": [],
+                              "context": [],
+                          }
+                          hunks.append(cur_hunk)
+                  elif cur_hunk is not None:
+                      if ln.startswith("-") and not ln.startswith("---"):
+                          cur_hunk["removed"].append(ln[1:])
+                      elif ln.startswith("+") and not ln.startswith("+++"):
+                          cur_hunk["added"].append(ln[1:])
+                      elif ln.startswith(" "):
+                          cur_hunk["context"].append(ln[1:])
+              return hunks
+
+          def find_best_window(file_lines, needle_lines):
+              clean_needles = [l.strip() for l in needle_lines if l.strip()]
+              if not clean_needles or not file_lines:
+                  return None, 0.0
+              stripped_file = [l.strip() for l in file_lines]
+              win_len = max(1, len(clean_needles))
+              anchor = max(clean_needles, key=len)
+              cand_indices = [i for i, l in enumerate(stripped_file) if anchor in l or (l in anchor and len(l) >= 8)]
+              if not cand_indices:
+                  anchor_toks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", anchor))
+                  if anchor_toks:
+                      scored = []
+                      for i, l in enumerate(stripped_file):
+                          ltoks = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", l))
+                          ov = len(anchor_toks & ltoks)
+                          if ov >= max(1, len(anchor_toks) // 2):
+                              scored.append((ov, i))
+                      scored.sort(reverse=True)
+                      cand_indices = [i for _, i in scored[:25]]
+              best_pos, best_ratio = None, 0.0
+              needle_blob = "\n".join(clean_needles)
+              for ci in cand_indices[:40]:
+                  lo = max(0, ci - win_len)
+                  hi = min(len(stripped_file), ci + win_len + 4)
+                  ratio = difflib.SequenceMatcher(None, needle_blob, "\n".join(stripped_file[lo:hi])).ratio()
+                  if ratio > best_ratio:
+                      best_ratio = ratio
+                      best_pos = ci + 1
+              return best_pos, best_ratio
+
+          def dump_slice(file_lines, center_line, radius=25):
+              lo = max(1, center_line - radius)
+              hi = min(len(file_lines), center_line + radius)
+              return "\n".join(f"{idx:5d}: {file_lines[idx - 1].rstrip()}" for idx in range(lo, hi + 1))
+
+          if failed_broths:
+              items, untagged = hp.load_patches(effective_source, ignore_untagged=True)
+              conflicts_root = Path("work/debug_conflicts")
+              conflicts_root.mkdir(parents=True, exist_ok=True)
+
+              summary_md.append("### 🔬 Forensic Conflict Diagnosis (Non-Stop Full Queue Scan)")
+              summary_md.append("")
+              if untagged:
+                  summary_md.append(f"⚠️ **Untagged patches detected (missing h72/y72/c72/h73/y73/c73/all* token):** `{', '.join(untagged)}`")
+                  summary_md.append("")
+
+              for b in failed_broths:
+                  b_dir = conflicts_root / b
+                  b_dir.mkdir(parents=True, exist_ok=True)
+                  base_patch_dir = Path(f"work/base_patches/{b}")
+                  tree_dir = Path(tree_roots[b])
+
+                  # Index baseline patches per touched file
+                  file_history = {}
+                  base_list = sorted(
+                      [p for p in base_patch_dir.iterdir() if p.is_file() and p.suffix.lower() in (".patch", ".diff")],
+                      key=lambda x: x.name.encode("utf-8"),
+                  )
+                  for bp in base_list:
+                      for tp in hp.extract_touched_paths(bp.read_bytes()):
+                          file_history.setdefault(tp, []).append(f"[BASE] {bp.name}")
+
+                  _, _, planned = hp.build_plan_for_tree(
+                      broth=b,
+                      all_items=items,
+                      dst_dir=base_patch_dir,
+                      sep_mode="auto",
+                      prefix_mode=prefix_mode,
+                  )
+
+                  summary_md.append(f"#### 🍲 Broth `{b}` ({len(planned)} planned HotPot patches)")
+                  summary_md.append("| # | Planned File | Source | Verdict | Key Finding |")
+                  summary_md.append("|---|---|---|---|---|")
+
+                  with tempfile.TemporaryDirectory(prefix=f"forensic_{b}_") as td:
+                      replay_dir = Path(td) / "replay"
+                      shutil.copytree(tree_dir, replay_dir, symlinks=True)
+                      tainted_files = set()
+
+                      for idx, pp in enumerate(planned, 1):
+                          touched = hp.extract_touched_paths(pp.content)
+                          strip = hp.detect_strip_level(pp.content, replay_dir)
+                          cmd_base = ["patch", f"-p{strip}", "--batch", "--forward", "--no-backup-if-mismatch"]
+
+                          dry0 = subprocess.run(
+                              cmd_base + ["--fuzz=0", "--dry-run"],
+                              input=pp.content, cwd=str(replay_dir), capture_output=True
+                          )
+                          out0 = (dry0.stdout + dry0.stderr).decode("utf-8", errors="replace").strip()
+                          has_off = "offset" in out0.lower()
+
+                          if dry0.returncode == 0 and not (strict_zero_offset and has_off):
+                              subprocess.run(cmd_base + ["--fuzz=0"], input=pp.content, cwd=str(replay_dir), capture_output=True)
+                              for tp in touched:
+                                  file_history.setdefault(tp, []).append(f"[HOTPOT #{idx:02d}] {pp.src.rel_path}")
+                              vtag = "⚠️ PASS (OFFSET)" if has_off else "✅ PASS (0-FUZZ)"
+                              summary_md.append(f"| {idx} | `{pp.out_filename}` | `{pp.src.rel_path}` | {vtag} | `-p{strip}` |")
+                              continue
+
+                          # Automated Root-Cause Classification
+                          rev0 = subprocess.run(
+                              ["patch", f"-p{strip}", "-R", "--batch", "--fuzz=0", "--dry-run", "--no-backup-if-mismatch"],
+                              input=pp.content, cwd=str(replay_dir), capture_output=True
+                          )
+                          rev2 = subprocess.run(
+                              ["patch", f"-p{strip}", "-R", "--batch", "--fuzz=2", "--dry-run", "--no-backup-if-mismatch"],
+                              input=pp.content, cwd=str(replay_dir), capture_output=True
+                          )
+                          fuzz2 = subprocess.run(
+                              cmd_base + ["--fuzz=2", "--dry-run"],
+                              input=pp.content, cwd=str(replay_dir), capture_output=True
+                          )
+
+                          cascade_note = " (⚠️ follows earlier skipped patch on same file)" if any(tp in tainted_files for tp in touched) else ""
+
+                          if dry0.returncode == 0 and strict_zero_offset and has_off:
+                              verdict = "OFFSET_REJECTED"
+                              brief = f"0-fuzz OK but offset rejected{cascade_note}"
+                          elif rev0.returncode == 0 or rev2.returncode == 0:
+                              verdict = "ALREADY_APPLIED_OR_DUPLICATE"
+                              rev_mode = "fuzz=0" if rev0.returncode == 0 else "fuzz=2"
+                              brief = f"Reverse-apply (`patch -R --{rev_mode}`) SUCCEEDED -> patch already present or duplicated!{cascade_note}"
+                          elif fuzz2.returncode == 0:
+                              verdict = "CONTEXT_DRIFT_FUZZ2_OK"
+                              brief = f"Fails --fuzz=0 but PASSES --fuzz=2 (context shifted, refreshable){cascade_note}"
+                          else:
+                              verdict = "HARD_CONFLICT"
+                              brief = f"Hunk mismatch even at --fuzz=2{cascade_note}"
+
+                          safe_stem = re.sub(r"[^A-Za-z0-9_.-]+", "_", pp.out_filename)
+                          case_dir = b_dir / f"{idx:02d}_{verdict}_{safe_stem}"
+                          rej_dir = case_dir / "02_rejects"
+                          src_snap_dir = case_dir / "03_current_source_full"
+                          case_dir.mkdir(parents=True, exist_ok=True)
+                          rej_dir.mkdir(parents=True, exist_ok=True)
+                          src_snap_dir.mkdir(parents=True, exist_ok=True)
+
+                          # 1. Exact patch bytes fed to GNU patch (verify A.patch vs B.patch via SHA256)
+                          (case_dir / "01_failed_patch_exact.patch").write_bytes(pp.content)
+
+                          # 2. Isolated replay copy to harvest real .rej + FULL current source snapshot
+                          rej_found = []
+                          with tempfile.TemporaryDirectory(prefix="rej_iso_") as iso_td:
+                              iso_dir = Path(iso_td) / "tree"
+                              iso_dir.mkdir(parents=True, exist_ok=True)
+                              for tp in touched:
+                                  src_f = resolve_in_tree(replay_dir, tp)
+                                  if src_f is not None:
+                                      rel_inside = src_f.relative_to(replay_dir)
+                                      iso_f = iso_dir / rel_inside
+                                      iso_f.parent.mkdir(parents=True, exist_ok=True)
+                                      shutil.copy2(src_f, iso_f)
+
+                                      snap_raw = src_snap_dir / rel_inside
+                                      snap_raw.parent.mkdir(parents=True, exist_ok=True)
+                                      shutil.copy2(src_f, snap_raw)
+                                      raw_lines = src_f.read_text(encoding="utf-8", errors="replace").splitlines()
+                                      nl_txt = "\n".join(f"{i:5d}: {l}" for i, l in enumerate(raw_lines, 1)) + "\n"
+                                      (snap_raw.with_suffix(snap_raw.suffix + ".numbered.txt")).write_text(nl_txt, encoding="utf-8")
+
+                              subprocess.run(
+                                  ["patch", f"-p{strip}", "--batch", "--forward", "--fuzz=0"],
+                                  input=pp.content, cwd=str(iso_dir), capture_output=True
+                              )
+                              for rf in sorted(iso_dir.rglob("*.rej")):
+                                  rel_r = rf.relative_to(iso_dir)
+                                  dst_r = rej_dir / rel_r
+                                  dst_r.parent.mkdir(parents=True, exist_ok=True)
+                                  shutil.copy2(rf, dst_r)
+                                  rej_found.append(str(rel_r))
+
+                          # 3. Smart Hunk Anchor & Current Source Context Diagnosis
+                          hunks = parse_hunks(pp.content.decode("utf-8", errors="replace"))
+                          diag = [
+                              "========================================================================",
+                              f"FORENSIC CONFLICT DIAGNOSIS :: Broth={b} :: Queue #{idx:02d}",
+                              "========================================================================",
+                              f"Verdict          : {verdict}",
+                              f"Summary          : {brief}",
+                              f"Planned Out File : {pp.out_filename}",
+                              f"Original Source  : {pp.src.rel_path}",
+                              f"Patch SHA256     : {pp.sha256}",
+                              f"Detected Strip   : -p{strip}",
+                              f"Touched Files    : {', '.join(touched) or '(none)'}",
+                              f"Captured .rej    : {', '.join(rej_found) or '(none — e.g. missing file or offset-only)'}",
+                              "",
+                              "--- Prior Patches That Already Touched Same File(s) ---",
+                          ]
+                          for tp in touched:
+                              hist = file_history.get(tp, [])
+                              diag.append(f"  * {tp}:")
+                              if hist:
+                                  for h_item in hist:
+                                      diag.append(f"      - {h_item}")
+                              else:
+                                  diag.append("      - (none — untouched since clean tarball)")
+
+                          diag.extend([
+                              "",
+                              "--- GNU patch --fuzz=0 Output ---",
+                              out0 or "(empty)",
+                              "",
+                              "--- Reverse-Apply (-R) Duplicate Check ---",
+                              f"  -R --fuzz=0 rc={rev0.returncode} | -R --fuzz=2 rc={rev2.returncode}",
+                              "",
+                              "--- Smart Hunk Anchor & Current Source Context Locator ---",
+                          ])
+
+                          for h_idx, hk in enumerate(hunks, 1):
+                              f_rel = hk["file"]
+                              src_f = resolve_in_tree(replay_dir, f_rel)
+                              diag.append(f"\n[Hunk #{h_idx}] File: {f_rel} | Header: @@ -{hk['old_start']},{hk['old_cnt']} +{hk['new_start']},{hk['new_cnt']} @@ {hk['func_hint']}")
+                              if src_f is None:
+                                  diag.append(f"  ❌ Target file does not exist in {replay_dir}!")
+                                  continue
+                              flines = src_f.read_text(encoding="utf-8", errors="replace").splitlines()
+
+                              pos_add, ratio_add = find_best_window(flines, hk["added"])
+                              if pos_add and ratio_add >= 0.80:
+                                  diag.append(f"  🔎 [DUPLICATE/ALREADY-FIXED SIGNAL] Patch '+' lines ALREADY match current file near L{pos_add} (similarity={ratio_add:.0%})!")
+
+                              pos_rem, ratio_rem = find_best_window(flines, hk["removed"] or hk["context"])
+                              if pos_rem and ratio_rem >= 0.45:
+                                  diag.append(f"  📍 [ANCHOR LOCATED] Closest match to patch '-' lines near L{pos_rem} (similarity={ratio_rem:.0%}, expected L{hk['old_start']}):")
+                                  diag.append(dump_slice(flines, pos_rem, radius=22))
+                              else:
+                                  diag.append(f"  📍 [FALLBACK LINE WINDOW] Current file around expected L{hk['old_start']}:")
+                                  diag.append(dump_slice(flines, hk["old_start"], radius=22))
+
+                              if hk["func_hint"]:
+                                  fm = re.search(r"\b([A-Za-z_][A-Za-z0-9_]{3,})\s*\(", hk["func_hint"])
+                                  if fm:
+                                      fname = fm.group(1)
+                                      func_hits = [i + 1 for i, l in enumerate(flines) if fname in l and not l.startswith((" ", "\t"))]
+                                      if func_hits and (not pos_rem or abs(func_hits[0] - pos_rem) > 40):
+                                          diag.append(f"  📍 [FUNC HEADER '{fname}' AT L{func_hits[0]}]:")
+                                          diag.append(dump_slice(flines, func_hits[0], radius=15))
+
+                          (case_dir / "00_diagnosis.txt").write_text("\n".join(diag) + "\n", encoding="utf-8")
+
+                          for tp in touched:
+                              tainted_files.add(tp)
+
+                          icon = "♻️" if verdict == "ALREADY_APPLIED_OR_DUPLICATE" else ("⚠️" if verdict == "CONTEXT_DRIFT_FUZZ2_OK" else "❌")
+                          summary_md.append(f"| {idx} | `{pp.out_filename}` | `{pp.src.rel_path}` | {icon} `{verdict}` | {brief} |")
+
+                  summary_md.append("")
+
+              (conflicts_root / "CONFLICT_SUMMARY.md").write_text("\n".join(summary_md) + "\n", encoding="utf-8")
+          else:
+              summary_md.append("✅ **All active broths passed `Neon/HotPot.py` 0-fuzz verification cleanly!**")
+              summary_md.append("")
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as sf:
+              sf.write("\n".join(summary_md) + "\n")
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as of:
+              of.write(f"passed_matrix={json.dumps({'include': passed_matrix_items}, separators=(',', ':'))}\n")
+              of.write(f"has_passed_broths={'true' if passed_matrix_items else 'false'}\n")
+              of.write(f"all_broths_passed={'true' if (not failed_broths and hotpot_rc == 0) else 'false'}\n")
+              of.write(f"failed_broths={','.join(failed_broths)}\n")
+          PYEOF
+
+      - name: Upload HotPot verification report (always)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotpot-verify-report-run${{ github.run_number }}
+          path: |
+            work/out/hotpot_verify_report.txt
+            work/out/hotpot_console.log
+            work/out/staged_inventory.txt
+            work/meta/
+          if-no-files-found: ignore
+
+      - name: Upload Forensic Conflict Bundle (.rej + exact .patch + full source snapshots)
+        if: steps.hotpot-eval.outputs.all_broths_passed != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-conflicts-run${{ github.run_number }}
+          path: work/debug_conflicts/
+          if-no-files-found: ignore
+
+      - name: Upload passed broths handoff package for quilt refresh
+        if: steps.hotpot-eval.outputs.has_passed_broths == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotpot-handoff-run${{ github.run_number }}
+          path: work/handoff/
+          retention-days: 1
+
+  quilt-refresh-and-bundle:
+    name: "2. Quilt Refresh & 4-Layer Verify (${{ matrix.broth }} | ${{ matrix.dev_display }} ${{ matrix.driver_dot }})"
+    needs: plan-and-hotpot
+    if: needs.plan-and-hotpot.outputs.has_passed_broths == 'true'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-and-hotpot.outputs.passed_matrix) }}
+    env:
+      HP_BROTH: ${{ matrix.broth }}
+      HP_DEV_ID: ${{ matrix.dev_id }}
+      HP_DEV_DISPLAY: ${{ matrix.dev_display }}
+      HP_SERIES: ${{ matrix.series }}
+      HP_DRIVER_VER: ${{ matrix.driver_ver }}
+      HP_DRIVER_DOT: ${{ matrix.driver_dot }}
+      HP_BUILD_KERNEL_VERSION: ${{ matrix.kernel_version }}
+      HP_SOURCE_SHORT_SHA: ${{ matrix.source_short_sha }}
+      HP_OUTPUT_PATCH_DIR: ${{ matrix.output_patch_dir }}
+      HP_RELEASE_PREFIX: ${{ matrix.release_prefix }}
+      HP_OUT_TAR_NAME: ${{ matrix.out_tar_name }}
+      HP_OUT_ZIP_NAME: ${{ matrix.out_zip_name }}
+      HP_RUN_PROFILE: ${{ inputs.run_profile }}
+      HP_HOTPOT_MODE: ${{ needs.plan-and-hotpot.outputs.hotpot_mode }}
+    steps:
+      - name: Install quilt & verification tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq curl jq xz-utils patch quilt zip
+
+      - name: Download handoff package from Stage 1
+        uses: actions/download-artifact@v4
+        with:
+          name: hotpot-handoff-run${{ github.run_number }}
+          path: work/handoff
+
+      - name: Download & verify paired mt_wifi tarball (read-only verify, SHA256 pinned)
+        run: |
+          set -euo pipefail
+          mkdir -p work/tarballs
+          python3 - <<'PYEOF'
+          import hashlib, json, os, subprocess
+          from pathlib import Path
+
+          broth = os.environ["HP_BROTH"]
+          meta = json.loads(Path(f"work/handoff/{broth}/meta.json").read_text(encoding="utf-8"))
+          tb = meta["tarball"]
+          fname = tb["filename"]
+          expected_sha = tb["sha256"]
+          dest = Path("work/tarballs") / fname
+
+          urls = []
+          if tb.get("download_url"):
+              urls.append(tb["download_url"])
+          for u in tb.get("fallback_urls", []):
+              if u not in urls:
+                  urls.append(u)
+
+          ok = False
+          for url in urls:
+              print(f"[{broth}] Fetching {url}")
+              res = subprocess.run(["curl", "-fsSL", "--retry", "3", "--connect-timeout", "15", "-o", str(dest), url])
+              if res.returncode == 0 and dest.is_file():
+                  actual_sha = hashlib.sha256(dest.read_bytes()).hexdigest()
+                  if actual_sha == expected_sha:
+                      print(f"✅ [{broth}] Tarball SHA256 verified: {actual_sha}")
+                      ok = True
+                      break
+                  print(f"⚠️ SHA256 mismatch from {url}: {actual_sha} != {expected_sha}")
+                  dest.unlink()
+          if not ok:
+              raise SystemExit(f"❌ 錯誤：無法下載並校驗 {fname} (expected SHA256={expected_sha})")
+          PYEOF
+
+      - name: Full-bundle dry quilt refresh & 4-layer strict verify (0-fuzz / 0-offset / byte-identical)
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          shopt -s nullglob
+
+          BROTH_HO="$GITHUB_WORKSPACE/work/handoff/${HP_BROTH}"
+          WORK_PATCH_DIR="${BROTH_HO}/work_patches"
+          SRC_SNAPSHOT_DIR="${BROTH_HO}/source_snapshot"
+          SRC_OVERLAY_DIR="${BROTH_HO}/src_overlay"
+          HOTPOT_ADDED_LIST="${BROTH_HO}/hotpot_added.list"
+          META_JSON="${BROTH_HO}/meta.json"
+
+          TAR_FNAME=$(jq -r '.tarball.filename' "$META_JSON")
+          TAR_SHA256=$(jq -r '.tarball.sha256' "$META_JSON")
+          TAR_MD5=$(jq -r '.tarball.md5' "$META_JSON")
+          REPO_URL=$(jq -r '.repo_url' "$META_JSON")
+          REPO_BRANCH=$(jq -r '.repo_branch' "$META_JSON")
+          SOURCE_FULL_SHA=$(jq -r '.source_full_sha' "$META_JSON")
+          SOURCE_ONELINE=$(jq -r '.source_oneline' "$META_JSON")
+          KERNEL_FILE=$(jq -r '.kernel_file' "$META_JSON")
+          KERNEL_HASH=$(jq -r '.kernel_hash' "$META_JSON")
+          BASE_ORIGIN=$(jq -r '.base_origin' "$META_JSON")
+          TARBALL="$GITHUB_WORKSPACE/work/tarballs/${TAR_FNAME}"
+
+          PATCH_LIST=$(mktemp)
+          ORIG_DIR=$(mktemp -d)
+          QUILT_DIR=$(mktemp -d)
+          VERIFY_DIR=$(mktemp -d)
+          QUILTRC=$(mktemp)
+          trap 'rm -rf "$PATCH_LIST" "$ORIG_DIR" "$QUILT_DIR" "$VERIFY_DIR" "$QUILTRC"' EXIT
+
+          find "$WORK_PATCH_DIR" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -printf '%f\n' | LC_ALL=C sort > "$PATCH_LIST"
+          PATCH_COUNT=$(wc -l < "$PATCH_LIST")
+          HOTPOT_ADDED_COUNT=$(grep -c . "$HOTPOT_ADDED_LIST" || true)
+          [ "$PATCH_COUNT" -gt 0 ] || { echo "❌ 錯誤：${WORK_PATCH_DIR} 內找不到任何補丁"; exit 1; }
+
+          {
+            echo "=== PiSKuit Neon HotPot Hotfix Suite — 4-Layer Quilt Verification Report ==="
+            echo "Broth ID         : ${HP_BROTH} (${HP_DEV_DISPLAY} | ImmortalWrt ${HP_SERIES} | mt_wifi v${HP_DRIVER_DOT})"
+            echo "Run Profile      : ${HP_RUN_PROFILE} | HotPot Mode: ${HP_HOTPOT_MODE}"
+            echo "Repo URL         : ${REPO_URL} (${REPO_BRANCH})"
+            echo "Baseline Commit  : ${SOURCE_ONELINE} (${SOURCE_FULL_SHA})"
+            echo "Linux Kernel     : ${HP_BUILD_KERNEL_VERSION} (file: ${KERNEL_FILE}, hash: ${KERNEL_HASH})"
+            echo "Baseline Origin  : ${BASE_ORIGIN}"
+            echo "Output Patch Dir : ${HP_OUTPUT_PATCH_DIR}/"
+            echo "Total Patches    : ${PATCH_COUNT} (HotPot added: ${HOTPOT_ADDED_COUNT})"
+            echo ""
+            echo "=== Paired mt_wifi Binary Tarball Traceability (NOT redistributed) ==="
+            echo "Tarball          : ${TAR_FNAME}"
+            echo "SHA256           : ${TAR_SHA256}"
+            echo "MD5              : ${TAR_MD5}"
+            echo ""
+            echo "=== Newly Added HotPot Patches ==="
+            if [ "$HOTPOT_ADDED_COUNT" -gt 0 ]; then
+              cat "$HOTPOT_ADDED_LIST"
+            else
+              echo "(none matched this broth)"
+            fi
+          } | tee "$GITHUB_WORKSPACE/verify_report.txt"
+
+          unpack_target() {
+            local dest="$1"
+            xzcat "$TARBALL" | tar -C "$dest" -xf -
+            [ -d "$dest/mt_wifi" ] || { echo "❌ 錯誤：解壓縮後找不到 mt_wifi/ 目錄"; exit 1; }
+            if [ -d "$SRC_OVERLAY_DIR" ]; then
+              cp -fpR "$SRC_OVERLAY_DIR/." "$dest"
+            fi
+          }
+
+          # [1/4] Baseline reference tree (apply unrefreshed work_patches with OpenWrt --fuzz=2)
+          unpack_target "$ORIG_DIR"
+          while IFS= read -r p_name; do
+            if ! patch -d "$ORIG_DIR" --fuzz=2 --no-backup-if-mismatch -f -p1 -E < "$WORK_PATCH_DIR/$p_name" > "$GITHUB_WORKSPACE/apply_orig.log" 2>&1; then
+              echo "❌ 錯誤：[1/4] 基準對照組套用 ${p_name} 失敗！"
+              cat "$GITHUB_WORKSPACE/apply_orig.log"
+              mkdir -p "$GITHUB_WORKSPACE/rejects"
+              cp "$GITHUB_WORKSPACE/apply_orig.log" "$GITHUB_WORKSPACE/rejects/"
+              (cd "$ORIG_DIR" && find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rejects/" \;)
+              exit 1
+            fi
+          done < "$PATCH_LIST"
+          echo "✅ [1/4] 基準對照組建立完成（全部 ${PATCH_COUNT} 支補丁套用成功）" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          # [2/4] OpenWrt standard dry quilt refresh
+          cat > "$QUILTRC" <<'QEOF'
+          QUILT_PATCHES=patches
+          QUILT_PC=.pc
+          QUILT_PATCH_OPTS="--fuzz=2"
+          QUILT_DIFF_OPTS="-p"
+          QUILT_REFRESH_ARGS="-p ab --no-timestamps --no-index"
+          QEOF
+
+          unpack_target "$QUILT_DIR"
+          mkdir -p "$QUILT_DIR/patches"
+          while IFS= read -r p_name; do
+            cp -a "$WORK_PATCH_DIR/$p_name" "$QUILT_DIR/patches/$p_name"
+          done < "$PATCH_LIST"
+          cp -f "$PATCH_LIST" "$QUILT_DIR/patches/series"
+
+          echo "" >> "$GITHUB_WORKSPACE/verify_report.txt"
+          echo "=== [2/4] Full-Bundle Dry Quilt Refresh Log ===" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          (
+            cd "$QUILT_DIR"
+            while IFS= read -r p_name; do
+              if ! PUSH_OUT=$(quilt --quiltrc "$QUILTRC" push 2>&1); then
+                echo "❌ 錯誤：[2/4] quilt push 失敗於 ${p_name}"
+                echo "$PUSH_OUT"
+                mkdir -p "$GITHUB_WORKSPACE/rejects"
+                printf '%s\n' "$PUSH_OUT" > "$GITHUB_WORKSPACE/rejects/quilt_push_${p_name}.log"
+                find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rejects/" \;
+                exit 1
+              fi
+
+              REFRESH_OUT=$(quilt --quiltrc "$QUILTRC" refresh 2>&1)
+              if grep -qi "Warning:" <<< "$REFRESH_OUT"; then
+                if grep -Fqx "$p_name" "$HOTPOT_ADDED_LIST" 2>/dev/null; then
+                  echo "  [REFRESHED with HotPot warning] ${p_name}: $(tr '\n' ' ' <<< "$REFRESH_OUT")" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+                  if [ "$HP_RUN_PROFILE" != "debug_verify" ]; then
+                    echo "❌ 錯誤：release 模式下新增 HotPot 補丁 ${p_name} 不允許 quilt refresh 警告！"
+                    exit 1
+                  fi
+                else
+                  echo "  [REFRESHED with upstream warning] ${p_name}: $(tr '\n' ' ' <<< "$REFRESH_OUT")" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+                fi
+              else
+                echo "  [REFRESHED clean] ${p_name}" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+              fi
+            done < "$PATCH_LIST"
+          )
+
+          REFRESHED_DIR="$GITHUB_WORKSPACE/refreshed_${HP_OUTPUT_PATCH_DIR}"
+          rm -rf "$REFRESHED_DIR"
+          mkdir -p "$REFRESHED_DIR"
+          while IFS= read -r p_name; do
+            cp -f "$QUILT_DIR/patches/$p_name" "$REFRESHED_DIR/$p_name"
+          done < "$PATCH_LIST"
+          echo "✅ [2/4] 全部 ${PATCH_COUNT} 支補丁已完成 dry quilt refresh" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          # [3/4] Strict Verify: EVERY patch at --fuzz=0 (0 fuzz, 0 offset, 0 warning) + byte-identical diff -ruN
+          unpack_target "$VERIFY_DIR"
+          echo "" >> "$GITHUB_WORKSPACE/verify_report.txt"
+          echo "=== [3/4] Strict Verify (ALL ${PATCH_COUNT} Patches: --fuzz=0, offset=0) ===" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          while IFS= read -r p_name; do
+            STRICT_OUT=$(patch -d "$VERIFY_DIR" --fuzz=0 --no-backup-if-mismatch -f -p1 -E < "$REFRESHED_DIR/$p_name" 2>&1) || {
+              echo "❌ 錯誤：[3/4] 嚴格驗證階段套用 ${p_name} 失敗！"
+              echo "$STRICT_OUT"
+              mkdir -p "$GITHUB_WORKSPACE/rejects"
+              printf '%s\n' "$STRICT_OUT" > "$GITHUB_WORKSPACE/rejects/strict_${p_name}.log"
+              (cd "$VERIFY_DIR" && find . -name '*.rej' -exec cp --parents {} "$GITHUB_WORKSPACE/rejects/" \;)
+              exit 1
+            }
+
+            if grep -qE "(with fuzz [0-9]+|offset -?[0-9]+ lines?|Hunk #[0-9]+ FAILED|saving rejects|middle of line|Warning:)" <<< "$STRICT_OUT"; then
+              echo "❌ 錯誤：${p_name} 在 --fuzz=0 嚴格驗證仍有 fuzz / offset / 異常警告！"
+              echo "$STRICT_OUT"
+              exit 1
+            fi
+            echo "  [PASS fuzz=0 offset=0] ${p_name}" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+          done < "$PATCH_LIST"
+
+          diff -ruN "$ORIG_DIR" "$VERIFY_DIR" || { echo "❌ 錯誤：refresh 後最終 C 原始碼與基準對照組存在差異！"; exit 1; }
+          echo "✅ [3/4] 位元級驗證通過：${PATCH_COUNT}/${PATCH_COUNT} 達 fuzz=0、offset=0，diff -ruN 100% 一致！" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+
+          # [4/4] C-source baseline audit (informational check so intentional HotPot upgrades never false-fail)
+          echo "" >> "$GITHUB_WORKSPACE/verify_report.txt"
+          echo "=== [4/4] C-Source Baseline Integrity Audit ===" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+          if [ "$HP_DRIVER_VER" = "7672" ]; then
+            check_anchor() {
+              local label="$1" pattern="$2" rel="$3"
+              if grep -Fq "$pattern" "$VERIFY_DIR/$rel"; then
+                echo "  [INTACT] ${label}" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+              else
+                echo "  [NOTICE: MODIFIED BY HOTPOT] ${label} (${rel} changed from SAEnguine line — verify intentional)" | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+              fi
+            }
+            check_anchor "PMF Category & 0x7F" 'UCHAR Category = (UCHAR)(pHdr->Octet[(pHdr->FC.Order ? 4 : 0)] & 0x7F);' "mt_wifi/embedded/security/pmf.c"
+            check_anchor "SAE pSaeIns = NULL" 'pSaeIns = NULL;' "mt_wifi/embedded/security/sae.c"
+            check_anchor "STA RSNXE bounds check" 'if ((pEid->Len + 2) <= sizeof(ie_list->rsnxe_ie))' "mt_wifi/embedded/sta/sanity.c"
+            check_anchor "RRM snprintf %.*s" 'snprintf(ssidbuf, sizeof(ssidbuf), "%.*s", SsidLen, pSsid)' "mt_wifi/embedded/common/rrm.c"
+            check_anchor "041 cmm_data wcid tr_entry" 'tr_entry = &tr_ctl->tr_entry[pEntry->wcid];' "mt_wifi/embedded/common/cmm_data.c"
+          else
+            echo "  [OK] 7.6.7.3 upstream native tree + HotPot patches verified byte-identical." | tee -a "$GITHUB_WORKSPACE/verify_report.txt"
+          fi
+
+      - name: Package modular tar.gz, full audit zip, diffs, dual-layer SHA256 & release notes
+        id: bundle
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+
+          BROTH_HO="$GITHUB_WORKSPACE/work/handoff/${HP_BROTH}"
+          META_JSON="${BROTH_HO}/meta.json"
+          SRC_SNAPSHOT_DIR="${BROTH_HO}/source_snapshot"
+          HOTPOT_ADDED_LIST="${BROTH_HO}/hotpot_added.list"
+          REFRESHED_DIR="$GITHUB_WORKSPACE/refreshed_${HP_OUTPUT_PATCH_DIR}"
+
+          RELEASE_TAG="${HP_RELEASE_PREFIX}k${HP_BUILD_KERNEL_VERSION}-${HP_SOURCE_SHORT_SHA}"
+          EXPORT_DIR="$GITHUB_WORKSPACE/export_${HP_BROTH}"
+          rm -rf "$EXPORT_DIR"
+          mkdir -p "$EXPORT_DIR/${HP_OUTPUT_PATCH_DIR}"
+
+          cp -a "$REFRESHED_DIR/." "$EXPORT_DIR/${HP_OUTPUT_PATCH_DIR}/"
+          cp -f "$GITHUB_WORKSPACE/verify_report.txt" "$EXPORT_DIR/verify_report.txt"
+          cp -f "$GITHUB_WORKSPACE/work/handoff/hotpot_verify_report.txt" "$EXPORT_DIR/hotpot_verify_report.txt"
+          cp -f "$META_JSON" "$EXPORT_DIR/bundle_meta.json"
+
+          set +e
+          diff -ruN "$SRC_SNAPSHOT_DIR" "$EXPORT_DIR/${HP_OUTPUT_PATCH_DIR}" > "$EXPORT_DIR/diff_hotpot_vs_baseline.txt"
+          DIFF_RC=$?
+          set -e
+          [ "$DIFF_RC" -le 1 ] || { echo "❌ 錯誤：diff 執行異常 (rc=$DIFF_RC)"; exit 1; }
+
+          cd "$EXPORT_DIR"
+
+          # 1. Clean modular tar.gz (exact drop-in patches-7673/ or patches-7672/ directory only)
+          tar --sort=name --owner=0 --group=0 --numeric-owner -czf "$HP_OUT_TAR_NAME" "$HP_OUTPUT_PATCH_DIR"
+
+          # 2. Full audit zip
+          zip -r "$HP_OUT_ZIP_NAME" "$HP_OUTPUT_PATCH_DIR" verify_report.txt hotpot_verify_report.txt diff_hotpot_vs_baseline.txt bundle_meta.json
+
+          # 3. Dual-layer SHA256 checksums (archives + every individual patch file)
+          {
+            sha256sum "$HP_OUT_TAR_NAME" "$HP_OUT_ZIP_NAME"
+            find "$HP_OUTPUT_PATCH_DIR" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) -printf '%P\0' \
+              | sort -z \
+              | xargs -0 -I{} sha256sum "${HP_OUTPUT_PATCH_DIR}/{}"
+          } > sha256sum.txt
+
+          PATCH_COUNT=$(find "$HP_OUTPUT_PATCH_DIR" -maxdepth 1 -type f \( -name '*.patch' -o -name '*.diff' \) | wc -l)
+          HOTPOT_ADDED_COUNT=$(grep -c . "$HOTPOT_ADDED_LIST" || true)
+          TAR_SHA256=$(sha256sum "$HP_OUT_TAR_NAME" | awk '{print $1}')
+          REPO_URL=$(jq -r '.repo_url' "$META_JSON")
+          REPO_BRANCH=$(jq -r '.repo_branch' "$META_JSON")
+          SOURCE_FULL_SHA=$(jq -r '.source_full_sha' "$META_JSON")
+          SOURCE_ONELINE=$(jq -r '.source_oneline' "$META_JSON")
+          KERNEL_HASH=$(jq -r '.kernel_hash' "$META_JSON")
+          BASE_ORIGIN=$(jq -r '.base_origin' "$META_JSON")
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${RELEASE_TAG}/${HP_OUT_TAR_NAME}"
+
+          {
+            echo "## 🍲 PiSKuit Neon HotPot Hotfix Suite — \`mt_wifi v${HP_DRIVER_DOT}\` | ${HP_DEV_DISPLAY} [\`${HP_BROTH}\`] (Linux \`${HP_BUILD_KERNEL_VERSION}\`)"
+            echo ""
+            echo "> **Six-Broth Automated Security Patch Bundle** — Built by **PiSKuit Neon HotPot Hotfix Patch Suite Builder** (\`mode=${HP_HOTPOT_MODE}\`), verified with **0-fuzz / 0-offset** OpenWrt standard \`dry quilt refresh\` & byte-identical tree equivalence."
+            echo ""
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| **Broth / Target Tree** | **\`${HP_BROTH}\`** — \`${REPO_URL}\` (\`${REPO_BRANCH}\`, ImmortalWrt \`${HP_SERIES}\`) |"
+            echo "| **Driver Target & Shell** | \`mt_wifi v${HP_DRIVER_DOT}\` → drop-in directory \`${HP_OUTPUT_PATCH_DIR}/\` |"
+            echo "| **Baseline Commit** | \`${SOURCE_ONELINE}\` (\`${SOURCE_FULL_SHA}\`) |"
+            echo "| **Linux Kernel** | \`${HP_BUILD_KERNEL_VERSION}\` (SHA256: \`${KERNEL_HASH}\`) |"
+            echo "| **Patch Baseline Origin** | \`${BASE_ORIGIN}\` |"
+            echo "| **HotPot Additions** | **+${HOTPOT_ADDED_COUNT}** PiSKuit Neon HotPot patch(es) (\`${HP_HOTPOT_MODE}\`), **${PATCH_COUNT}** patches total |"
+            echo "| **4-Layer Verification** | **${PATCH_COUNT}/${PATCH_COUNT}** \`dry quilt refresh\` + \`patch --fuzz=0\` (**0 fuzz, 0 offset**) + \`diff -ruN\` byte-identical |"
+            echo "| **Modular Archive SHA256** | \`${TAR_SHA256}\` |"
+            echo ""
+            echo "### 🔥 Included PiSKuit Neon HotPot Additions (\`${HP_BROTH}\`)"
+            if [ "$HOTPOT_ADDED_COUNT" -gt 0 ]; then
+              while IFS= read -r fn; do
+                [ -n "$fn" ] || continue
+                echo "- \`${HP_OUTPUT_PATCH_DIR}/${fn}\`"
+              done < "$HOTPOT_ADDED_LIST"
+            else
+              echo "- *(No additional HotPot patch targeted \`${HP_BROTH}\`; baseline refreshed cleanly)*"
+            fi
+            echo ""
+            echo "### ⚡ Modular Drop-In Usage (Flint 2 / ImmortalWrt CI)"
+            echo "\`\`\`bash"
+            echo "rm -rf package/mtk/drivers/mt_wifi/${HP_OUTPUT_PATCH_DIR}"
+            echo "curl -fsSL \"${DOWNLOAD_URL}\" -o /tmp/${HP_OUT_TAR_NAME}"
+            echo "echo \"${TAR_SHA256}  /tmp/${HP_OUT_TAR_NAME}\" | sha256sum -c -"
+            echo "tar -C package/mtk/drivers/mt_wifi -xzf /tmp/${HP_OUT_TAR_NAME}"
+            echo "rm -f /tmp/${HP_OUT_TAR_NAME}"
+            echo "\`\`\`"
+            echo ""
+            echo "### 📦 Included Assets"
+            echo "- \`${HP_OUT_TAR_NAME}\`: Clean \`${HP_OUTPUT_PATCH_DIR}/\` directory only (direct CI drop-in)."
+            echo "- \`${HP_OUT_ZIP_NAME}\`: Full audit bundle (patches + 4-layer report + HotPot report + baseline diff + metadata)."
+            echo "- \`verify_report.txt\` & \`hotpot_verify_report.txt\`: Complete verification logs."
+            echo "- \`diff_hotpot_vs_baseline.txt\`: Exact diff introduced over baseline."
+            echo "- \`sha256sum.txt\`: Dual-layer SHA256 checksums for archives and every individual patch."
+          } > "$EXPORT_DIR/release_notes.md"
+
+          echo "HP_EXPORT_DIR=${EXPORT_DIR}" >> "$GITHUB_ENV"
+          echo "HP_RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+          echo "status=success" >> "$GITHUB_OUTPUT"
+
+      - name: Upload verified bundle artifact
+        if: steps.bundle.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hotpot-bundle-${{ matrix.broth }}-k${{ matrix.kernel_version }}-${{ matrix.source_short_sha }}
+          path: ${{ env.HP_EXPORT_DIR }}
+
+      - name: Upload quilt failure debug logs & rejects
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-quilt-rejects-${{ matrix.broth }}-run${{ github.run_number }}
+          path: |
+            rejects/
+            verify_report.txt
+            apply_orig.log
+          if-no-files-found: ignore
+
+  compile-gate:
+    name: "3. Real OpenWrt Compile Gate (${{ matrix.broth }} | ${{ inputs.compile_verify }})"
+    needs: [plan-and-hotpot, quilt-refresh-and-bundle]
+    if: >-
+      inputs.compile_verify != 'none' &&
+      needs.plan-and-hotpot.outputs.all_broths_passed == 'true' &&
+      needs.quilt-refresh-and-bundle.result == 'success'
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-and-hotpot.outputs.passed_matrix) }}
+    env:
+      HP_BROTH: ${{ matrix.broth }}
+      HP_DEV_ID: ${{ matrix.dev_id }}
+      HP_SERIES: ${{ matrix.series }}
+      HP_DRIVER_VER: ${{ matrix.driver_ver }}
+      HP_OUTPUT_PATCH_DIR: ${{ matrix.output_patch_dir }}
+      HP_OUT_TAR_NAME: ${{ matrix.out_tar_name }}
+      HP_COMPILE_VERIFY: ${{ inputs.compile_verify }}
+    steps:
+      - name: Free disk space (Ubuntu)
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          swap-storage: false
+
+      - name: Download verified HotPot bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hotpot-bundle-${{ matrix.broth }}-k${{ matrix.kernel_version }}-${{ matrix.source_short_sha }}
+          path: work/bundle_in
+
+      - name: Initialize OpenWrt build environment
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo bash -c 'bash <(curl -sL https://build-scripts.immortalwrt.eu.org/init_build_environment.sh)'
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /srcdir
+          sudo chown "$USER:$GROUPS" /srcdir
+
+      - name: Clone target OpenWrt repo & apply verified HotPot patch bundle (dual-layer SHA256)
+        run: |
+          set -euo pipefail
+          META="work/bundle_in/bundle_meta.json"
+          REPO_URL=$(jq -r '.repo_url' "$META")
+          REPO_BRANCH=$(jq -r '.repo_branch' "$META")
+          SOURCE_FULL_SHA=$(jq -r '.source_full_sha' "$META")
+
+          git clone "$REPO_URL" -b "$REPO_BRANCH" /srcdir/openwrt
+          git -C /srcdir/openwrt checkout --detach "$SOURCE_FULL_SHA"
+          ln -sf /srcdir/openwrt "$GITHUB_WORKSPACE/openwrt"
+
+          cd "$GITHUB_WORKSPACE/openwrt"
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+          # Dual-layer SHA256 check on the newly generated bundle
+          (
+            cd "$GITHUB_WORKSPACE/work/bundle_in"
+            grep -F "  ${HP_OUT_TAR_NAME}" sha256sum.txt | sha256sum -c -
+          )
+          rm -rf "package/mtk/drivers/mt_wifi/${HP_OUTPUT_PATCH_DIR}"
+          tar -C package/mtk/drivers/mt_wifi -xzf "$GITHUB_WORKSPACE/work/bundle_in/${HP_OUT_TAR_NAME}"
+          (
+            cd package/mtk/drivers/mt_wifi
+            grep -F "  ${HP_OUTPUT_PATCH_DIR}/" "$GITHUB_WORKSPACE/work/bundle_in/sha256sum.txt" | sha256sum -c -
+          )
+
+          # Configure 7.6.7.2 vs 7.6.7.3 driver tarballs cleanly
+          if [ "$HP_DRIVER_VER" = "7672" ] && [ "$HP_SERIES" = "21.02" ]; then
+            sed -i "s/${HP_TARBALL_7673}/${HP_TARBALL_7672}/g" package/mtk/drivers/mt_wifi/Makefile
+            sed -i 's/20250408-5f71ec/20231229-5f71ec/g' package/mtk/drivers/warp/Makefile
+          fi
+
+          # Use upstream MT7986 AX6000 defconfig locked to GL-MT6000
+          cp -f defconfig/mt7986-ax6000.config .config
+          sed -i '/mt7981/Id' .config
+          MTK_SUB=$(grep -rl 'define Device/glinet_gl-mt6000' target/linux/mediatek/image/*.mk | head -n 1 | xargs -r basename -s .mk)
+          [ -n "$MTK_SUB" ] || { echo "❌ 錯誤：找不到 glinet_gl-mt6000 子目標"; exit 1; }
+
+          sed -i '/CONFIG_DEFAULT_TARGET_mediatek/d;/CONFIG_TARGET_mediatek/d;/CONFIG_TARGET_DEVICE/d;/CONFIG_TARGET_MULTI_PROFILE/d;/CONFIG_TARGET_PER_DEVICE_ROOTFS/d' .config
+          {
+            echo "CONFIG_TARGET_mediatek=y"
+            echo "CONFIG_TARGET_mediatek_${MTK_SUB}=y"
+            echo "CONFIG_TARGET_mediatek_${MTK_SUB}_DEVICE_glinet_gl-mt6000=y"
+            echo 'CONFIG_MTK_MT_WIFI_FIRMWARE_PATH_MT7986="mt7986-fw-20240823"'
+            echo 'CONFIG_WARP_CHIPSET="mt7986"'
+            echo '# CONFIG_MTK_MEMORY_SHRINK is not set'
+          } >> .config
+
+          sed -i '/CONFIG_MTK_MT_WIFI_DRIVER_VERSION_/d' .config
+          if [ "$HP_DRIVER_VER" = "7672" ] && [ "$HP_SERIES" = "25.12" ]; then
+            DRV72=$(grep -oE '^[[:space:]]*config[[:space:]]+[A-Za-z0-9_]*7672[A-Za-z0-9_]*' package/mtk/drivers/mt_wifi/config.in | awk '{print $2}' | head -n 1 || true)
+            [ -n "$DRV72" ] && echo "CONFIG_${DRV72}=y" >> .config
+          else
+            echo 'CONFIG_MTK_MT_WIFI_DRIVER_VERSION_7673=y' >> .config
+          fi
+
+          make defconfig
+          make download -j8
+
+      - name: Compile OpenWrt target (${{ inputs.compile_verify }})
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/openwrt"
+          if [ "$HP_COMPILE_VERIFY" = "mt_wifi_only" ]; then
+            make tools/install -j"$(nproc)" 2>&1 | tee build.log
+            make toolchain/install -j"$(nproc)" 2>&1 | tee -a build.log
+            make target/linux/compile -j"$(nproc)" 2>&1 | tee -a build.log
+            make package/mtk/drivers/mt_wifi/compile -j"$(nproc)" V=s 2>&1 | tee -a build.log
+          else
+            make -j"$(nproc)" 2>&1 | tee build.log || make -j1 V=s 2>&1 | tee -a build.log
+          fi
+
+      - name: Upload compile failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-compile-${{ matrix.broth }}-run${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/build_dir/**/*.rej
+          if-no-files-found: ignore
+
+  publish-releases:
+    name: "4. Publish PiSKuit Neon HotPot Releases (${{ matrix.broth }})"
+    needs: [plan-and-hotpot, quilt-refresh-and-bundle, compile-gate]
+    if: >-
+      needs.plan-and-hotpot.outputs.should_publish == 'true' &&
+      needs.plan-and-hotpot.outputs.all_broths_passed == 'true' &&
+      needs.quilt-refresh-and-bundle.result == 'success' &&
+      (needs.compile-gate.result == 'success' || needs.compile-gate.result == 'skipped')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan-and-hotpot.outputs.passed_matrix) }}
+    env:
+      HP_BROTH: ${{ matrix.broth }}
+      HP_DEV_DISPLAY: ${{ matrix.dev_display }}
+      HP_DRIVER_DOT: ${{ matrix.driver_dot }}
+      HP_BUILD_KERNEL_VERSION: ${{ matrix.kernel_version }}
+      HP_SOURCE_SHORT_SHA: ${{ matrix.source_short_sha }}
+      HP_RELEASE_PREFIX: ${{ matrix.release_prefix }}
+      HP_OUT_TAR_NAME: ${{ matrix.out_tar_name }}
+      HP_OUT_ZIP_NAME: ${{ matrix.out_zip_name }}
+    steps:
+      - name: Download verified HotPot bundle artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: hotpot-bundle-${{ matrix.broth }}-k${{ matrix.kernel_version }}-${{ matrix.source_short_sha }}
+          path: work/release_pkg
+
+      - name: Upload PiSKuit Neon HotPot Bundle to GitHub Release
+        id: gh-release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "${{ env.HP_RELEASE_PREFIX }}k${{ env.HP_BUILD_KERNEL_VERSION }}-${{ env.HP_SOURCE_SHORT_SHA }}"
+          name: "🍲 PiSKuit Neon HotPot Hotfix Suite — mt_wifi ${{ env.HP_DRIVER_DOT }} | ${{ env.HP_DEV_DISPLAY }} [${{ env.HP_BROTH }}] (Linux ${{ env.HP_BUILD_KERNEL_VERSION }} @ ${{ env.HP_SOURCE_SHORT_SHA }})"
+          make_latest: "false"
+          body_path: work/release_pkg/release_notes.md
+          files: |
+            work/release_pkg/${{ env.HP_OUT_TAR_NAME }}
+            work/release_pkg/${{ env.HP_OUT_ZIP_NAME }}
+            work/release_pkg/verify_report.txt
+            work/release_pkg/hotpot_verify_report.txt
+            work/release_pkg/diff_hotpot_vs_baseline.txt
+            work/release_pkg/sha256sum.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune old Releases (current broth prefix only, keep newest ${{ env.HP_KEEP_RELEASES }})
+        if: steps.gh-release.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 100 --json tagName,createdAt \
+            | jq -r --arg prefix "$HP_RELEASE_PREFIX" --argjson keep "$HP_KEEP_RELEASES" \
+              '[.[] | select(.tagName | startswith($prefix))] | sort_by(.createdAt) | reverse | .[$keep:] | .[].tagName' \
+            | while IFS= read -r old_tag; do
+                [ -n "$old_tag" ] || continue
+                echo "Deleting old release & tag: $old_tag"
+                gh release delete "$old_tag" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+              done
+
+  final-verdict:
+    name: "5. Final Suite Verdict Gate"
+    needs: [plan-and-hotpot, quilt-refresh-and-bundle, compile-gate, publish-releases]
+    if: always()
+    runs-on: ubuntu-22.04
+    env:
+      HP_ALL_PASSED: ${{ needs.plan-and-hotpot.outputs.all_broths_passed }}
+      HP_FAILED_BROTHS: ${{ needs.plan-and-hotpot.outputs.failed_broths }}
+      HP_J1: ${{ needs.plan-and-hotpot.result }}
+      HP_J2: ${{ needs.quilt-refresh-and-bundle.result }}
+      HP_J3: ${{ needs.compile-gate.result }}
+      HP_J4: ${{ needs.publish-releases.result }}
+    steps:
+      - name: Enforce final status gate
+        run: |
+          set -euo pipefail
+          {
+            echo "## 🏁 PiSKuit Neon HotPot Final Verdict"
+            echo ""
+            echo "| Stage | Result |"
+            echo "|---|---|"
+            echo "| 1. Prep & HotPot 0-Fuzz Verify | \`${HP_J1}\` (all_broths_passed=\`${HP_ALL_PASSED}\`, failed=\`${HP_FAILED_BROTHS:-none}\`) |"
+            echo "| 2. Quilt Refresh & 4-Layer Verify | \`${HP_J2}\` |"
+            echo "| 3. Real OpenWrt Compile Gate | \`${HP_J3}\` |"
+            echo "| 4. Publish GitHub Releases | \`${HP_J4}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$HP_J1" != "success" ] || [ "$HP_ALL_PASSED" != "true" ]; then
+            echo "❌ Stage 1 存在失敗湯頭 (${HP_FAILED_BROTHS:-unknown})，請下載 debug-conflicts-run${GITHUB_RUN_NUMBER} 查看完整 .rej、衝突診斷與當下 C 原碼全貌！"
+            exit 1
+          fi
+          if [ "$HP_J2" != "success" ]; then
+            echo "❌ Stage 2 (Quilt Refresh & 4-Layer Verify) 未完全通過！"
+            exit 1
+          fi
+          if [ "$HP_J3" != "success" ] && [ "$HP_J3" != "skipped" ]; then
+            echo "❌ Stage 3 (Compile Gate) 編譯失敗！"
+            exit 1
+          fi
+          if [ "$HP_J4" != "success" ] && [ "$HP_J4" != "skipped" ]; then
+            echo "❌ Stage 4 (Publish Releases) 發布失敗！"
+            exit 1
+          fi
+          echo "✅ 全流程驗收通過！"
