@@ -1,0 +1,2 @@
+# MediaTek-MTK-PiSKuit-mt_wifi-Neon-HotPot-Patches
+PiSKuit (PSK+Biscuit: crumbles on touch) &amp; SAEnguine (not sanguine) 6-tree Neon HotPot patches for MediaTek MT798x (GL-MT6000 Flint 2, MT3000, AX6000, AX3000T) mt_wifi v7.6.7.2/7.6.7.3 — fixes WPA2/WPA3 DPP/OWE, ECC freeze &amp; residual flaws; 0-fuzz/0-offset ImmortalWrt/OpenWrt (hanwckf/Yuzhii0718/chasey-dev, 5.4/6.12) | @TW641 (Bufferbloat.net dev)
