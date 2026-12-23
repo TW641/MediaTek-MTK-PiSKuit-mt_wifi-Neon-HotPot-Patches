@@ -283,8 +283,8 @@ python3 Neon/HotPot.py \
 
 - **First-Generation SAEnguine Modular Backports**: [TW641/MediaTek-MTK-SAEnguine-mt_wifi-Backport-Patches](https://github.com/TW641/MediaTek-MTK-SAEnguine-mt_wifi-Backport-Patches)
 - **Automated GL-MT6000 (Flint 2) Firmware Builder**: [TW641/GL.iNet-GL-MT6000-Flint-2-ImmortalWrt-Builder](https://github.com/TW641/GL.iNet-GL-MT6000-Flint-2-ImmortalWrt-Builder)
-- **Public Disclosures**: [SAEnguine (2026-12-12)](https://subjective.work/blog/saenguine/en.html) | [PiSKuit (2026-12-18)](https://subjective.work/blog/piskuit/en.html)
-- **Upstream Trees**: [`hanwckf`](https://github.com/hanwckf/immortalwrt-mt798x) | [`Yuzhii0718`](https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf) | [`chasey-dev`](https://github.com/chasey-dev/immortalwrt-mt798x-rebase)
+- **Public Disclosures**: [SAEnguine (2026-12-12)](https://subjective.work/blog/saenguine/en.html)｜[PiSKuit (2026-12-18)](https://subjective.work/blog/piskuit/en.html)
+- **Upstream Trees**: [`hanwckf`](https://github.com/hanwckf/immortalwrt-mt798x)｜[`Yuzhii0718`](https://github.com/Yuzhii0718/immortalwrt-mt798x-hanwckf)｜[`chasey-dev`](https://github.com/chasey-dev/immortalwrt-mt798x-rebase)
 
 ---
 
